@@ -1,0 +1,2 @@
+# test_upload_crc runs once at app start; wait for its result.
+waitexit 60000

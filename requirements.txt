@@ -1,0 +1,5 @@
+# Host tooling for the SDK: pip install -r requirements.txt
+# pyusb: USB access for flashing (tools/play_flash.py), screenshots and selftest read-back.
+pyusb>=1.2
+# Pillow: font and kanji-atlas tools (tools/eve_font.py, tools/kanji_atlas.py) and sim tests; 8.0 adds getlength/getbbox/textbbox.
+Pillow>=8.0

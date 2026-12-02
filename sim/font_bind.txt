@@ -1,0 +1,3 @@
+# font_bind_test draws one page and returns; capture that page.
+waitexit 60000
+shotnow font_bind

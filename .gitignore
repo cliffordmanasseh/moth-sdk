@@ -1,0 +1,4 @@
+build/
+libplay/*.a
+__pycache__/
+*.pyc

@@ -1,0 +1,21 @@
+# app: selftest
+# Answer the input prompts, turn 8 knobs and the encoder, then let the fixed
+# 5 s knob, 12 s encoder and 22 s LED waits run out.  The final result table
+# includes the audio module; the blank FAT32 card (mkfs.fat) has the 0x55AA
+# boot signature, so sd passes.
+wait 800
+pad 1 1
+wait 100
+key 1
+wait 100
+turn 5
+knob 1 2000
+knob 2 2100
+knob 3 2200
+knob 4 2300
+knob 5 2400
+knob 6 2500
+knob 7 2600
+knob 8 2700
+wait 52000
+shot selftest

@@ -1,0 +1,7 @@
+# app: hello_play
+wait 300
+press 1 1
+release 1 1
+press 1 1
+release 1 1
+shot hello

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Polyend Play bootloader (16d0:0ea0) and libplay apps (1209:0001/0002): USB access for
+# the logged-in user.
+# 1209:0001/0002 are pid.codes TEST IDs: not unique, for test environments
+# only; other test devices using them also get access through this rule.
+# Install with: make flash-permissions
+SUBSYSTEM=="usb", ATTRS{idVendor}=="16d0", ATTRS{idProduct}=="0ea0", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0002", TAG+="uaccess"
