@@ -108,7 +108,10 @@ typedef struct {
     bdt_t    table[(NUM_ENDPOINTS + 1) * 4];
     uint8_t  ep0_rx[2][EP0_SIZE];
     uint8_t  ep0_tx[2][EP0_SIZE];
-    uint8_t  bulk_rx[64];
+    /* One buffer per ping-pong bank: both banks used to point at a single
+     * 64-byte buffer, so a back-to-back host packet overwrote the one the
+     * ISR had not consumed yet (every other EP2 packet was lost). */
+    uint8_t  bulk_rx[2][64];
 #if HAL_USB_MIDI
     uint8_t  midi_rx[2][64];
     uint8_t  midi_tx[64];
@@ -254,16 +257,15 @@ static void bdt_set(int idx, void *buf, uint16_t len, uint8_t data1)
     table[idx].desc = BDT_DESC(len, data1);
 }
 
-#if HAL_USB_MIDI
 /* Arm an OUT (RX) BDT without DTS so a DATA0/DATA1 toggle or ping-pong
  * phase mismatch (e.g. across SET_CONFIGURATION / SET_INTERFACE / host
- * reopen) never silently discards a packet and leaves OWN=0. */
+ * reopen) never silently discards a packet and leaves OWN=0.  Used by both
+ * the MIDI endpoint and the vendor EP2 bulk sink. */
 static void bdt_set_rx(int idx, void *buf, uint16_t len)
 {
     table[idx].addr = (uint32_t)(uintptr_t)buf;
     table[idx].desc = BDT_OWN | ((uint32_t)(len) << 16);
 }
-#endif
 
 static uint32_t bdt_pid(int idx)
 {
@@ -355,8 +357,8 @@ static void usb_setup_request(void)
             /* EP1 IN: TX+handshake (0x15).  EP2 OUT: RX+handshake (0x19). */
             USB0->USB0_ENDPT1 = 0x15;
             USB0->USB0_ENDPT2 = 0x19;
-            bdt_set(BDI(2, RX, 0), bulk_rx, sizeof bulk_rx, DATA0);
-            bdt_set(BDI(2, RX, 1), bulk_rx, sizeof bulk_rx, DATA0);
+            bdt_set_rx(BDI(2, RX, 0), bulk_rx[0], sizeof bulk_rx[0]);
+            bdt_set_rx(BDI(2, RX, 1), bulk_rx[1], sizeof bulk_rx[1]);
 #if HAL_USB_MIDI
             /* SET_CONFIGURATION resets the host's endpoint data toggles.
              * Reset ours too, or every second EP4 IN transfer is discarded
@@ -805,12 +807,14 @@ void hal_usb_handler(void)            /* IRQ53 */
                 bdt_set(idx, ep0_rx[idx & 1], EP0_SIZE, DATA1);
             } else if (ep == 2 && configured) {
                 int n = (int)(table[idx].desc >> 16) & 0x3FF;
-                bdt_set(idx, bulk_rx, sizeof bulk_rx, DATA0);
-                if (midi_sink && n > 0 && n <= (int)sizeof bulk_rx) {
+                uint8_t *buf = bulk_rx[idx & 1];
+
+                bdt_set_rx(idx, buf, sizeof bulk_rx[0]);
+                if (midi_sink && n > 0 && n <= (int)sizeof bulk_rx[0]) {
                     for (int i = 0; i + 3 < n; i += 4) {
-                        int ci = bulk_rx[i] & 0x0F;
+                        int ci = buf[i] & 0x0F;
                         for (int j = 1; j <= 3 && ci > 0; j++, ci--)
-                            if (bulk_rx[i + j]) midi_sink(bulk_rx[i + j]);
+                            if (buf[i + j]) midi_sink(buf[i + j]);
                     }
                 }
             }
