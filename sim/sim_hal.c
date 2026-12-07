@@ -492,6 +492,13 @@ int hal_sd_init(void)
 
 int hal_sd_ready(void) { return sd_fd >= 0; }
 
+int hal_sd_sync(void)
+{
+    if (sd_fd < 0) return -1;
+    (void)fsync(sd_fd);
+    return 0;
+}
+
 int hal_sd_read_block(uint32_t block, void *dst)
 {
     if (sd_fd < 0) return -1;

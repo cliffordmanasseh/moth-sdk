@@ -363,6 +363,9 @@ extern volatile uint32_t hal_sd_rbusy_last_us, hal_sd_rbusy_max_us, hal_sd_rbusy
 extern volatile uint32_t hal_sd_wbusy_hist[8];   /* <1/<5/<10/<25/<50/<100/<250/>=250 ms */
 extern volatile uint32_t hal_sd_writes, hal_sd_reads;
 int  hal_sd_ready(void);
+/* Wait until the card reports READY_FOR_DATA (CMD13).  Used as the FAT
+ * device's sync hook so an atomic rename cannot outrun the card cache. */
+int  hal_sd_sync(void);
 
 /* EVE frame path (hal_video.c). */
 void hal_video_display_rects(void);  /* R/G/B COLOR_RGB rectangles only */

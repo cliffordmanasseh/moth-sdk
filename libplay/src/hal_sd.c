@@ -1187,3 +1187,14 @@ int hal_sd_write_multi_step(hal_sd_multi_t *m, const void *block_src,
 }
 
 int hal_sd_ready(void) { return card_ok; }
+
+/* Card-level flush: wait until CMD13 reports tran + READY_FOR_DATA.  The
+ * block write waits for the data-end bit, but a card may still hold the
+ * write in its internal cache; an atomic file save that resets or loses
+ * power before that cache commits leaves the FAT/root directory stale.
+ * fat32_dev_t.sync calls this after every atomic rename step. */
+int hal_sd_sync(void)
+{
+    if (!card_ok) return -1;
+    return sd_wait_tran(500000u) == 0 ? 0 : -1;
+}
