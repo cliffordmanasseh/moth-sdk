@@ -23,7 +23,7 @@ int  hal_knobs15_update(int knob, uint16_t a, uint16_t b);
  * both have arrived.  get_raw() returns the last value for that axis. */
 void     hal_knobs15_set_raw(int slot, int axis, uint16_t value);
 uint16_t hal_knobs15_get_raw(int slot, int axis);   /* axis 0=A, 1=B */
-int      hal_knobs15_take_delta(int slot);          /* read and clear delta */
+int      hal_knobs15_take_delta(int slot);          /* steps since last take */
 const hal_knob15_t *hal_knobs15_get(int slot);
 int  hal_knobs15_slot(int knob);
 const hal_knob15_t *hal_knobs15_get_knob(int knob);

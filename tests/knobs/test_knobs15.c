@@ -49,11 +49,67 @@ static void test_delta(void)
     CHECK(hal_knobs15_get(1)->delta == 0, "knob 1 delta");
 }
 
+/* Steps that arrive between two takes (a long main-loop pass) all count;
+ * a wobble that the filter scores 0 must not erase a pending step. */
+static void test_take_accumulates(void)
+{
+    hal_knobs15_init();
+    (void)hal_knobs15_update(0, 0, 0);
+    CHECK(hal_knobs15_take_delta(0) == 0, "primed take");
+    CHECK(hal_knobs15_update(0, 400, 400) == 1, "step 1");
+    {
+        /* Feed a steady ramp until the filter has emitted two more steps. */
+        int got = 1, v = 400;
+        while (got < 3 && v < 4000) {
+            v += 40;
+            got += hal_knobs15_update(0, (uint16_t)v, (uint16_t)v) != 0;
+        }
+        CHECK(got == 3, "ramp gave %d steps", got);
+    }
+    CHECK(hal_knobs15_take_delta(0) == 3, "three steps, one take");
+    CHECK(hal_knobs15_take_delta(0) == 0, "taken");
+
+    hal_knobs15_init();
+    (void)hal_knobs15_update(1, 0, 0);
+    CHECK(hal_knobs15_update(1, 400, 400) == 1, "step");
+    (void)hal_knobs15_update(1, 380, 380);   /* above deadband, filter 0 */
+    CHECK(hal_knobs15_take_delta(1) == 1, "wobble kept the step");
+}
+
+static void test_take_caps_backlog(void)
+{
+    int sum = 0, takes = 0, d;
+
+    hal_knobs15_init();
+    (void)hal_knobs15_update(2, 0, 0);
+    for (int i = 0; i < 3; i++)
+        (void)hal_knobs15_take_delta(2);
+    /* Fake a 10-step backlog through the real filter path. */
+    {
+        int got = 0, v = 0;
+        while (got < 10 && v < 60000) {
+            v += 60;
+            got += hal_knobs15_update(2, (uint16_t)(v & 0xFFF),
+                                      (uint16_t)(v & 0xFFF)) != 0;
+        }
+        CHECK(got == 10, "backlog %d", got);
+    }
+    while ((d = hal_knobs15_take_delta(2)) != 0) {
+        CHECK(d <= 4 && d >= -4, "take %d over cap", d);
+        sum += d < 0 ? -d : d;
+        takes++;
+    }
+    CHECK(sum == 10, "backlog handed out %d", sum);
+    CHECK(takes >= 3, "spread over %d takes", takes);
+}
+
 int main(void)
 {
     test_init();
     test_value_touch();
     test_delta();
+    test_take_accumulates();
+    test_take_caps_backlog();
     if (failures) {
         printf("knob15-test: %d failures\n", failures);
         return 1;
