@@ -29,6 +29,9 @@ static encoder_filter_t filters[HAL_KNOBS15];
 static hal_knob15_t state[HAL_KNOBS15];
 static uint8_t primed[HAL_KNOBS15];
 static uint16_t stable[HAL_KNOBS15];
+/* Main-loop side only: how many of filters[].steps take_delta() has handed
+ * out.  The ISR never touches it. */
+static int32_t consumed[HAL_KNOBS15];
 
 /* Latest raw axis values from the 1 ms mux pipeline.  A and B are sampled on
  * different ticks (the ADC converts one channel at a time), so the pair is
@@ -45,6 +48,7 @@ void hal_knobs15_init(void)
         state[i].touched = 0;
         primed[i] = 0;
         stable[i] = 0;
+        consumed[i] = 0;
         raw_a[i] = raw_b[i] = 0;
         have_a[i] = have_b[i] = 0;
     }
@@ -101,12 +105,25 @@ uint16_t hal_knobs15_get_raw(int slot, int axis)
     return axis ? raw_b[slot] : raw_a[slot];
 }
 
+/* Steps accepted since the last call.  state[].delta only holds the latest
+ * pair update's step (the ISR overwrites it, a wobble writes 0), so a main
+ * loop pass longer than one ~30 ms pair period lost detents.  Instead this
+ * reads the filter's running step count, which the 1 ms ISR already keeps:
+ * one aligned 32-bit read is atomic on the M4, so no lock and no change to
+ * the ISR.  A backlog after a long pass is handed out at most
+ * HAL_KNOB15_TAKE_MAX per call so it does not land as one accelerated jump;
+ * the rest follows on the next polls. */
+#define HAL_KNOB15_TAKE_MAX 4
 int hal_knobs15_take_delta(int slot)
 {
     if (slot < 0 || slot >= HAL_KNOBS15) return 0;
-    int d = state[slot].delta;
+    int32_t now = *(volatile int32_t *)&filters[slot].steps;
+    int32_t d = now - consumed[slot];
+    if (d > HAL_KNOB15_TAKE_MAX) d = HAL_KNOB15_TAKE_MAX;
+    if (d < -HAL_KNOB15_TAKE_MAX) d = -HAL_KNOB15_TAKE_MAX;
+    consumed[slot] += d;
     state[slot].delta = 0;
-    return d;
+    return (int)d;
 }
 
 const hal_knob15_t *hal_knobs15_get(int slot)
