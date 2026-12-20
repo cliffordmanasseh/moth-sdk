@@ -34,10 +34,14 @@
 #define WS_DMAMUX_SPI0_TX 0x8Fu
 #define WS_VECTOR ((volatile uint32_t *)0x1FFF0600u)
 #define WS_IRQ_INDEX (16u + 2u)     /* eDMA channel 2 = IRQ2 */
+#define WS_BUSY_TIMEOUT_MS 50u      /* ~5x a 322-LED frame (~10 ms) */
 
 static uint8_t txbuf[WS_BYTES];
 static volatile int started;
 static volatile int dma_done;
+static uint32_t frame_start_ms;
+
+static void spi_clean(void);
 
 /* eDMA channel 2 major-loop completion.  Uses the eDMA interrupt and a
  * completion flag rather than polling TCD_CSR.DONE.  The ISR only clears
@@ -72,7 +76,17 @@ static void drain(void)
 
 int hal_ws2812_busy(void)
 {
-    return started && !dma_done;
+    if (!started || dma_done) return 0;
+    if ((uint32_t)(hal_millis() - frame_start_ms) >= WS_BUSY_TIMEOUT_MS) {
+        /* A missed eDMA completion IRQ would otherwise leave started=1
+         * forever and freeze all pad LEDs.  Tear down SPI0/eDMA cleanly
+         * so the next frame can run. */
+        spi_clean();
+        started = 0;
+        dma_done = 0;
+        return 0;
+    }
+    return 1;
 }
 
 /* Frame teardown: stop the channel, halt SPI0, clear both FIFOs and the SR
@@ -97,6 +111,7 @@ static void finish_frame(void)
     spi_clean();
     started = 0;
     dma_done = 0;
+    frame_start_ms = 0u;
 }
 
 static void begin_frame(void)
@@ -126,6 +141,7 @@ static void begin_frame(void)
     SPI0->SPI0_RSER |= 0x03000000u;       /* TFFF_DIRS | TFFF_RE */
     SPI0->SPI0_MCR &= ~1u;                /* unhalt */
     dma_done = 0;
+    frame_start_ms = hal_millis();
     started = 1;
     DMA->DMA_SERQ = WS_DMA_CHANNEL;
 }
@@ -158,6 +174,7 @@ void hal_ws2812_init(void)
 
     started = 0;
     dma_done = 0;
+    frame_start_ms = 0u;
 }
 
 void hal_ws2812_marker(uint8_t g, uint8_t r, uint8_t b)

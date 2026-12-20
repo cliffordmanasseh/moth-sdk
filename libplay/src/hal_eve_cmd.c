@@ -682,8 +682,8 @@ void hal_eve_cmd_get_status(hal_eve_cmd_status_t *out)
     if (!out)
         return;
     *out = cmd_status;
-    out->active = (uint32_t)cmd_active;
-    out->error = (uint32_t)cmd_error;
+    out->active = (uint32_t)(cmd_active || cmdb_active);
+    out->error = (uint32_t)(cmd_error || cmd_status.error);
     out->off = cmd_off;
     out->published = cmd_published;
 }
@@ -703,7 +703,7 @@ void hal_eve_cmd_clear_status(void)
     cmd_status.max_dl = 0;
     cmd_status.cmdb_space = 0;
     cmd_status.cmdb_ok = 0;
-    cmd_status.active = (uint32_t)cmd_active;
+    cmd_status.active = (uint32_t)(cmd_active || cmdb_active);
     cmd_status.error = (uint32_t)cmd_error;
     cmd_status.off = cmd_off;
     cmd_status.published = cmd_published;
