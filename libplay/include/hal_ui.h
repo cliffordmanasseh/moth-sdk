@@ -73,6 +73,7 @@ void hal_ui_font_bind_all(void);
 
 void hal_ui_begin(uint32_t bg);
 void hal_ui_end(void);
+void hal_ui_abort(void);
 void hal_ui_rect(int x0, int y0, int x1, int y1, uint32_t rgb);
 void hal_ui_line(int x0, int y0, int x1, int y1, uint32_t rgb);
 /* Width is in EVE 1/16 px units (16 = 1 px).  The normal 1 px width is

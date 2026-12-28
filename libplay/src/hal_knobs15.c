@@ -67,7 +67,7 @@ int hal_knobs15_update(int knob, uint16_t a, uint16_t b)
         state[knob].touched = (uint8_t)hal_knobs_touched(knob);
         return 0;
     }
-    int diff = (int)value - (int)stable[knob];
+    int diff = (int)(((uint32_t)(value - stable[knob]) + 2048u) & 4095u) - 2048;
     if (diff < 0) diff = -diff;
     if (diff < HAL_KNOB15_DEADBAND) {
         state[knob].touched = (uint8_t)hal_knobs_touched(knob);

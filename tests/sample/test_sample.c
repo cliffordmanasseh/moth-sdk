@@ -143,6 +143,48 @@ int main(void)
     rd.data = wav; rd.len = wav_len; rd.pos = 0;
     check(sample_wav_open(&w, r, pool, 64) == -1, "8-bit rejected");
 
+    /* Odd-sized fmt chunk (17 bytes + 1 RIFF pad byte) must still align data. */
+    {
+        uint8_t *p = wav;
+        memcpy(p, "RIFF", 4); p += 4;
+        p += put32(p, 42u);
+        memcpy(p, "WAVE", 4); p += 4;
+        memcpy(p, "fmt ", 4); p += 4;
+        p += put32(p, 17u);
+        p += put16(p, 1);
+        p += put16(p, 1);
+        p += put32(p, 44100);
+        p += put32(p, 88200);
+        p += put16(p, 2);
+        p += put16(p, 16);
+        *p++ = 0; /* 17th byte */
+        *p++ = 0; /* RIFF pad byte */
+        memcpy(p, "data", 4); p += 4;
+        p += put32(p, 4u);
+        p += put16(p, 555);
+        p += put16(p, (uint16_t)-777);
+        rd.data = wav; rd.len = (uint32_t)(p - wav); rd.pos = 0;
+        check(sample_wav_open(&w, r, pool, 64) == 0, "odd fmt open");
+        while (sample_wav_step(&w) > 0) { }
+        sample_wav_info(&w, &info);
+        check(info.frames == 2u && pool[0] == 555 && pool[2] == -777,
+              "odd fmt data aligned");
+    }
+
+    /* Unknown chunk with size 0xFFFFFFFF must fail instead of wrapping to 0. */
+    {
+        uint8_t *p = wav;
+        memcpy(p, "RIFF", 4); p += 4;
+        p += put32(p, 36u);
+        memcpy(p, "WAVE", 4); p += 4;
+        memcpy(p, "JUNK", 4); p += 4;
+        p += put32(p, 0xFFFFFFFFu);
+        memcpy(p, "data", 4); p += 4;
+        p += put32(p, 4u);
+        rd.data = wav; rd.len = (uint32_t)(p - wav); rd.pos = 0;
+        check(sample_wav_open(&w, r, pool, 64) == -1, "0xFFFFFFFF chunk rejected");
+    }
+
     printf("sample-wav-test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

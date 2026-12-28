@@ -202,11 +202,12 @@ static int split_path(const char *path, char *parent, char *name)
         if (*p == '/') slash = p;
     }
     if (slash == NULL) {
+        if (strlen(path) >= 64) return -1;
         parent[0] = 0;
         strcpy(name, path);
     } else {
         size_t n = (size_t)(slash - path);
-        if (n >= 128) return -1;
+        if (n >= 128 || strlen(slash + 1) >= 64) return -1;
         memcpy(parent, path, n);
         parent[n] = 0;
         strcpy(name, slash + 1);
@@ -265,16 +266,20 @@ static int zero_cluster(fat32_t *fs, uint32_t cluster)
 
 static uint32_t alloc_cluster(fat32_t *fs, uint32_t prev)
 {
+    if (fs->max_cluster < 2u) return 0;
     uint32_t start = fs->next_free;
-    if (start < 2) start = 2;
+    if (start < 2u || start > fs->max_cluster) start = 2u;
     for (uint32_t pass = 0; pass < 2; pass++) {
-        uint32_t first = pass ? 2 : start;
-        uint32_t last = pass ? start : fs->max_cluster;
+        uint32_t first = pass ? 2u : start;
+        uint32_t last = pass ? (start - 1u) : fs->max_cluster;
         for (uint32_t c = first; c <= last; c++) {
             if (fat_get(fs, c) == 0) {
                 if (fat_set(fs, c, FAT_EOC) != 0) return 0;
-                if (prev && fat_set(fs, prev, c) != 0) return 0;
-                fs->next_free = c + 1;
+                if (prev && fat_set(fs, prev, c) != 0) {
+                    (void)fat_set(fs, c, 0);
+                    return 0;
+                }
+                fs->next_free = (c >= fs->max_cluster) ? 2u : c + 1u;
                 return c;
             }
         }
@@ -286,14 +291,13 @@ static uint32_t alloc_cluster(fat32_t *fs, uint32_t prev)
  * next_free and wrapping once.  Returns 0 when no run fits. */
 static uint32_t find_free_run(fat32_t *fs, uint32_t need)
 {
-    if (need == 0) return 0;
-    uint32_t start = fs->next_free < 2 ? 2 : fs->next_free;
-    if (start > fs->max_cluster) start = 2;
-    uint32_t run = 0, first = 0;
+    if (need == 0u || fs->max_cluster < 2u) return 0;
+    uint32_t start = fs->next_free;
+    if (start < 2u || start > fs->max_cluster) start = 2u;
     for (int pass = 0; pass < 2; pass++) {
-        uint32_t lo = pass ? 2 : start;
-        uint32_t hi = pass ? start - 1u : fs->max_cluster;
-        if (hi > fs->max_cluster) hi = fs->max_cluster;
+        uint32_t lo = pass ? 2u : start;
+        uint32_t hi = pass ? (start - 1u) : fs->max_cluster;
+        uint32_t run = 0, first = 0;
         for (uint32_t c = lo; c <= hi; c++) {
             if (fat_get(fs, c) == 0) {
                 if (run == 0) first = c;
@@ -345,6 +349,28 @@ static int dir_free_entry(fat32_t *fs, uint32_t dir_cluster, uint32_t *lba,
     return 0;
 }
 
+static int bpb_is_fat32(const uint8_t *b)
+{
+    if (b[510] != 0x55 || b[511] != 0xAA) return 0;
+    uint16_t bps = rd16(b + 11);
+    uint8_t spc = b[13];
+    uint16_t reserved = rd16(b + 14);
+    uint8_t nfats = b[16];
+    uint16_t root_ent = rd16(b + 17);
+    uint16_t tot16 = rd16(b + 19);
+    uint16_t fatsz16 = rd16(b + 22);
+    uint32_t total = rd32(b + 32);
+    uint32_t fatsz32 = rd32(b + 36);
+    uint32_t root_c = rd32(b + 44);
+    if (bps != 512u || spc == 0u || (spc & (spc - 1u)) != 0u) return 0;
+    if (reserved == 0u || nfats == 0u) return 0;
+    if (root_ent != 0u || tot16 != 0u || fatsz16 != 0u) return 0;
+    if (fatsz32 == 0u || root_c < 2u) return 0;
+    if ((uint64_t)total <= (uint64_t)reserved + (uint64_t)nfats * fatsz32)
+        return 0;
+    return 1;
+}
+
 int fat32_mount(fat32_t *fs, const fat32_dev_t *dev)
 {
     if (fs == NULL || dev == NULL || dev->read == NULL) return -1;
@@ -353,15 +379,26 @@ int fat32_mount(fat32_t *fs, const fat32_dev_t *dev)
 
     if (read_sector(fs, 0) != 0) return -1;
     uint32_t bpb_lba = 0;
-    if (fs->sector[510] == 0x55 && fs->sector[511] == 0xAA) {
-        uint8_t type = fs->sector[446 + 4];
-        uint32_t part = rd32(fs->sector + 446 + 8);
-        if (type != 0 && part != 0) {
-            fs->part_lba = part;
-            bpb_lba = part;
+    /* Check superfloppy VBR at LBA 0 first: x86 boot code can occupy
+     * bytes 446..509 and look like a fake MBR partition entry. */
+    if (!bpb_is_fat32(fs->sector)) {
+        if (fs->sector[510] != 0x55 || fs->sector[511] != 0xAA) return -1;
+        uint32_t found = 0;
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = fs->sector + 446 + i * 16;
+            uint8_t type = p[4];
+            uint32_t part = rd32(p + 8);
+            if ((type == 0x0Bu || type == 0x0Cu) && part != 0u) {
+                found = part;
+                break;
+            }
         }
+        if (found == 0u) return -1;
+        fs->part_lba = found;
+        bpb_lba = found;
+        if (read_sector(fs, bpb_lba) != 0) return -1;
+        if (!bpb_is_fat32(fs->sector)) return -1;
     }
-    if (read_sector(fs, bpb_lba) != 0) return -1;
     const uint8_t *b = fs->sector;
     fs->bps = rd16(b + 11);
     fs->spc = b[13];
@@ -370,17 +407,12 @@ int fat32_mount(fat32_t *fs, const fat32_dev_t *dev)
     fs->fat_sz = rd32(b + 36);
     fs->root_cluster = rd32(b + 44);
     fs->total_sectors = rd32(b + 32);
-    if (fs->bps != 512 || fs->spc == 0 || fs->nfats == 0 ||
-        fs->fat_sz == 0 || fs->root_cluster < 2 ||
-        fs->total_sectors <= (uint32_t)fs->reserved +
-                             (uint32_t)fs->nfats * fs->fat_sz) {
-        return -1;
-    }
     fs->fat_lba = fs->part_lba + fs->reserved;
     fs->data_lba = fs->fat_lba + (uint32_t)fs->nfats * fs->fat_sz;
     fs->cluster_size = (uint32_t)fs->spc * fs->bps;
     fs->max_cluster = (fs->total_sectors - fs->reserved -
                        (uint32_t)fs->nfats * fs->fat_sz) / fs->spc + 1u;
+    if (fs->max_cluster < 2u) return -1;
     fs->next_free = 2;
     fs->sector_valid = 0;
     return 0;
@@ -509,21 +541,22 @@ int fat32_write_file(fat32_t *fs, const char *path, const void *data,
 
     uint8_t want[11];
     name11(name, want);
-    uint32_t dir_lba = 0, dir_off = 0;
+    uint32_t dir_lba = 0, dir_off = 0, old_first = 0;
     uint8_t old[32];
-    if (dir_find(fs, parent_cluster, want, &dir_lba, &dir_off, old) == 0) {
+    int had_old = (dir_find(fs, parent_cluster, want, &dir_lba, &dir_off,
+                            old) == 0);
+    if (had_old) {
         if (old[11] & ATTR_DIR) return -1;
-        uint32_t first = ((uint32_t)rd16(old + 20) << 16) | rd16(old + 26);
-        if (free_chain(fs, first) != 0) return -1;
-    } else if (dir_free_entry(fs, parent_cluster, &dir_lba, &dir_off) != 0) {
-        return -1;
+        old_first = ((uint32_t)rd16(old + 20) << 16) | rd16(old + 26);
     }
 
+    /* Allocate and write the new chain before touching the directory entry
+     * or freeing the old chain, so a full-card failure preserves old data. */
     uint32_t first = 0, prev = 0, done = 0;
     const uint8_t *src = (const uint8_t *)data;
     while (done < len) {
         uint32_t c = alloc_cluster(fs, prev);
-        if (c == 0) return -1;
+        if (c == 0) goto fail_new;
         if (first == 0) first = c;
         prev = c;
         uint32_t chunk = len - done;
@@ -541,13 +574,16 @@ int fat32_write_file(fat32_t *fs, const char *path, const void *data,
             } else {
                 memset(sec, 0, n);
             }
-            if (write_sector(fs, cluster_lba(fs, c) + pos / 512, sec) != 0) {
-                return -1;
-            }
+            if (write_sector(fs, cluster_lba(fs, c) + pos / 512, sec) != 0)
+                goto fail_new;
             pos += n;
         }
         done += chunk;
     }
+
+    if (fat_flush(fs) != 0) goto fail_new;
+    if (!had_old && dir_free_entry(fs, parent_cluster, &dir_lba, &dir_off) != 0)
+        goto fail_new;
 
     uint8_t e[32];
     memset(e, 0, sizeof e);
@@ -556,24 +592,42 @@ int fat32_write_file(fat32_t *fs, const char *path, const void *data,
     wr16(e + 20, (uint16_t)(first >> 16));
     wr16(e + 26, (uint16_t)first);
     wr32(e + 28, len);
-    if (read_sector(fs, dir_lba) != 0) return -1;
+    if (read_sector(fs, dir_lba) != 0) goto fail_new;
     memcpy(fs->sector + dir_off, e, 32);
-    if (write_sector(fs, dir_lba, fs->sector) != 0) return -1;
-    return fat_flush(fs);
+    if (write_sector(fs, dir_lba, fs->sector) != 0) goto fail_new;
+
+    if (had_old && old_first >= 2u) {
+        if (free_chain(fs, old_first) != 0) return -1;
+        return fat_flush(fs);
+    }
+    return 0;
+
+fail_new:
+    if (first >= 2u) {
+        (void)free_chain(fs, first);
+        (void)fat_flush(fs);
+    }
+    return -1;
 }
 
 int fat32_rename(fat32_t *fs, const char *oldpath, const char *newname)
 {
+    char parent[128], name[64];
+    if (split_path(oldpath, parent, name) != 0) return -1;
+    if (newname == NULL || newname[0] == 0) return -1;
+    uint32_t parent_cluster = fs->root_cluster;
+    if (parent[0] && find_dir(fs, parent, &parent_cluster) != 0) return -1;
+
     uint32_t lba = 0, off = 0;
-    uint8_t raw[32];
-    if (find_path(fs, oldpath, &lba, &off, raw, NULL, NULL, NULL) != 0) {
+    uint8_t raw[32], old_want[11], want[11];
+    name11(name, old_want);
+    if (dir_find(fs, parent_cluster, old_want, &lba, &off, raw) != 0) {
         return -1;
     }
-    uint8_t want[11];
     name11(newname, want);
-    uint8_t tmp[11];
-    memcpy(tmp, raw, 11);
-    if (memcmp(tmp, want, 11) == 0) return 0;
+    if (memcmp(raw, want, 11) == 0) return 0;
+    if (dir_find(fs, parent_cluster, want, NULL, NULL, NULL) == 0)
+        return -1;
     if (read_sector(fs, lba) != 0) return -1;
     memcpy(fs->sector + off, want, 11);
     return write_sector(fs, lba, fs->sector);
@@ -667,27 +721,36 @@ int fat32_open_write_size(fat32_t *fs, const char *path, uint32_t size,
 
     uint8_t want[11];
     name11(name, want);
-    uint32_t dir_lba = 0, dir_off = 0;
+    uint32_t dir_lba = 0, dir_off = 0, old_first = 0;
     uint8_t old[32];
-    if (dir_find(fs, parent_cluster, want, &dir_lba, &dir_off, old) == 0) {
+    int had_old = (dir_find(fs, parent_cluster, want, &dir_lba, &dir_off,
+                            old) == 0);
+    if (had_old) {
         if (old[11] & ATTR_DIR) return -1;
-        uint32_t first = ((uint32_t)rd16(old + 20) << 16) | rd16(old + 26);
-        if (free_chain(fs, first) != 0) return -1;
-    } else if (dir_free_entry(fs, parent_cluster, &dir_lba, &dir_off) != 0) {
-        return -1;
+        old_first = ((uint32_t)rd16(old + 20) << 16) | rd16(old + 26);
     }
 
-    uint32_t need = (size + fs->cluster_size - 1u) / fs->cluster_size;
+    uint32_t need = size ? ((size - 1u) / fs->cluster_size) + 1u : 0u;
     uint32_t first = 0;
     if (need) {
         first = find_free_run(fs, need);
         if (first == 0) return -1;
+        /* Claim the run in the FAT BEFORE dir_free_entry() can grow the parent
+         * directory via alloc_cluster(), preventing directory/file cross-links. */
         for (uint32_t i = 0; i < need; i++) {
             uint32_t v = (i + 1u == need) ? FAT_EOC : first + i + 1u;
-            if (fat_set(fs, first + i, v) != 0) return -1;
+            if (fat_set(fs, first + i, v) != 0) {
+                for (uint32_t j = 0; j < i; j++)
+                    (void)fat_set(fs, first + j, 0);
+                (void)fat_flush(fs);
+                return -1;
+            }
         }
-        fs->next_free = first + need;
+        fs->next_free = (need > fs->max_cluster - first) ? 2u : first + need;
     }
+    if (fat_flush(fs) != 0) goto fail_new;
+    if (!had_old && dir_free_entry(fs, parent_cluster, &dir_lba, &dir_off) != 0)
+        goto fail_new;
 
     uint8_t e[32];
     memset(e, 0, sizeof e);
@@ -696,9 +759,14 @@ int fat32_open_write_size(fat32_t *fs, const char *path, uint32_t size,
     wr16(e + 20, (uint16_t)(first >> 16));
     wr16(e + 26, (uint16_t)first);
     wr32(e + 28, size);
-    if (read_sector(fs, dir_lba) != 0) return -1;
+    if (read_sector(fs, dir_lba) != 0) goto fail_new;
     memcpy(fs->sector + dir_off, e, 32);
-    if (write_sector(fs, dir_lba, fs->sector) != 0) return -1;
+    if (write_sector(fs, dir_lba, fs->sector) != 0) goto fail_new;
+
+    if (had_old && old_first >= 2u) {
+        if (free_chain(fs, old_first) != 0) return -1;
+    }
+    if (fat_flush(fs) != 0) return -1;
 
     memset(f, 0, sizeof *f);
     f->fs = fs;
@@ -712,6 +780,13 @@ int fat32_open_write_size(fat32_t *fs, const char *path, uint32_t size,
     f->mode = 1;
     f->contig = 1;
     return 0;
+
+fail_new:
+    if (first >= 2u) {
+        (void)free_chain(fs, first);
+        (void)fat_flush(fs);
+    }
+    return -1;
 }
 
 int fat32_file_read(fat32_file_t *f, void *buf, uint32_t n, uint32_t *got)
@@ -721,36 +796,80 @@ int fat32_file_read(fat32_file_t *f, void *buf, uint32_t n, uint32_t *got)
         return -1;
     if (f->pos >= f->size || n == 0) return 0;
 
-    uint32_t within = f->pos % 512u;
-    uint32_t take = 512u - within;
-    if (take > n) take = n;
-    if (take > f->size - f->pos) take = f->size - f->pos;
+    uint8_t *dst = (uint8_t *)buf;
+    uint32_t total = 0;
+    uint32_t spc = f->fs->spc;
+    uint32_t csz = f->fs->cluster_size;
 
-    uint32_t off = f->pos % f->fs->cluster_size;
-    uint32_t lba = cluster_lba(f->fs, f->cluster) + off / 512u;
-    if (!f->sector_valid || f->sector_lba != lba) {
-        if (f->fs->dev.read == NULL ||
-            f->fs->dev.read(f->fs->dev.ctx, lba, f->sector) != 0) {
+    while (total < n && f->pos < f->size) {
+        if (f->cluster < 2u || f->cluster >= 0x0FFFFFF8u) {
             f->error = 1;
-            return -1;
+            break;
         }
-        f->sector_lba = lba;
-        f->sector_valid = 1;
-    }
-    memcpy(buf, f->sector + within, take);
-    f->pos += take;
-    if (got) *got = take;
-    if (f->pos % 512u == 0) f->sector_valid = 0;
+        uint32_t within = f->pos % 512u;
+        uint32_t rem = n - total;
+        uint32_t fleft = f->size - f->pos;
+        if (rem > fleft) rem = fleft;
 
-    if (f->pos % f->fs->cluster_size == 0 && f->pos < f->size) {
-        uint32_t next = cluster_next(f->fs, f->cluster);
-        if (next == 0) {
-            f->error = 1;
-            return -1;
+        uint32_t off = f->pos % csz;
+        uint32_t sec_in_cluster = off / 512u;
+        uint32_t lba = cluster_lba(f->fs, f->cluster) + sec_in_cluster;
+
+        /* Multi-sector fast path within the current cluster when aligned. */
+        if (within == 0u && rem >= 1024u && f->fs->dev.read_multi != NULL &&
+            (((uintptr_t)(dst + total)) & 3u) == 0u) {
+            uint32_t count = rem / 512u;
+            uint32_t cluster_left = spc - sec_in_cluster;
+            if (count > cluster_left) count = cluster_left;
+            if (count > 1u) {
+                if (read_sectors(f->fs, lba, dst + total, count) != 0) {
+                    f->error = 1;
+                    break;
+                }
+                uint32_t bytes = count * 512u;
+                f->pos += bytes;
+                total += bytes;
+                f->sector_valid = 0;
+                if (f->pos % csz == 0u && f->pos < f->size) {
+                    uint32_t next = cluster_next(f->fs, f->cluster);
+                    if (next == 0u) {
+                        f->error = 1;
+                        break;
+                    }
+                    f->cluster = next;
+                }
+                continue;
+            }
         }
-        f->cluster = next;
+
+        uint32_t take = 512u - within;
+        if (take > rem) take = rem;
+
+        if (!f->sector_valid || f->sector_lba != lba) {
+            if (f->fs->dev.read == NULL ||
+                f->fs->dev.read(f->fs->dev.ctx, lba, f->sector) != 0) {
+                f->error = 1;
+                break;
+            }
+            f->sector_lba = lba;
+            f->sector_valid = 1;
+        }
+        memcpy(dst + total, f->sector + within, take);
+        f->pos += take;
+        total += take;
+        if (f->pos % 512u == 0u) f->sector_valid = 0;
+
+        if (f->pos % csz == 0u && f->pos < f->size) {
+            uint32_t next = cluster_next(f->fs, f->cluster);
+            if (next == 0u) {
+                f->error = 1;
+                break;
+            }
+            f->cluster = next;
+        }
     }
-    return 0;
+    if (got) *got = total;
+    return f->error ? -1 : 0;
 }
 
 static int file_write_sector(fat32_file_t *f, uint32_t lba, const uint8_t *buf)
@@ -770,44 +889,53 @@ int fat32_file_write(fat32_file_t *f, const void *buf, uint32_t n, uint32_t *put
         return -1;
     if (n == 0) return 0;
 
-    uint32_t start = f->pos;
-    if (!f->contig) {
-        if (f->first_cluster == 0) {
-            uint32_t c = alloc_cluster(f->fs, 0);
-            if (c == 0) { f->error = 1; return -1; }
-            f->first_cluster = c;
-            f->cluster = c;
-        }
-        if (start != 0 && start % f->fs->cluster_size == 0) {
-            uint32_t c = alloc_cluster(f->fs, f->cluster);
-            if (c == 0) { f->error = 1; return -1; }
-            f->cluster = c;
-        }
-    }
-
-    uint32_t within = start % 512u;
-    uint32_t take = 512u - within;
-    if (take > n) take = n;
-    if (within == 0) memset(f->sector, 0, sizeof f->sector);
-    memcpy(f->sector + within, buf, take);
-    f->pos += take;
-    if (f->pos > f->size) f->size = f->pos;
-    if (put) *put = take;
-
-    if (within + take == 512u) {
-        uint32_t lba;
+    const uint8_t *src = (const uint8_t *)buf;
+    uint32_t total = 0;
+    while (total < n) {
+        uint32_t start = f->pos;
         if (f->contig) {
-            lba = f->data_lba + start / 512u;
+            if (start / 512u >= f->alloc_blocks) {
+                f->error = 1;
+                break;
+            }
         } else {
-            uint32_t off = start % f->fs->cluster_size;
-            lba = cluster_lba(f->fs, f->cluster) + off / 512u;
+            if (f->first_cluster == 0u) {
+                uint32_t c = alloc_cluster(f->fs, 0);
+                if (c == 0u) { f->error = 1; break; }
+                f->first_cluster = c;
+                f->cluster = c;
+            } else if (start != 0u && start % f->fs->cluster_size == 0u) {
+                uint32_t c = alloc_cluster(f->fs, f->cluster);
+                if (c == 0u) { f->error = 1; break; }
+                f->cluster = c;
+            }
         }
-        if (file_write_sector(f, lba, f->sector) != 0) return -1;
-        f->sector_valid = 0;
-    } else {
-        f->sector_valid = 1;
+
+        uint32_t within = start % 512u;
+        uint32_t take = 512u - within;
+        if (take > n - total) take = n - total;
+        if (within == 0u) memset(f->sector, 0, sizeof f->sector);
+        memcpy(f->sector + within, src + total, take);
+        f->pos += take;
+        if (f->pos > f->size) f->size = f->pos;
+        total += take;
+
+        if (within + take == 512u) {
+            uint32_t lba;
+            if (f->contig) {
+                lba = f->data_lba + start / 512u;
+            } else {
+                uint32_t off = start % f->fs->cluster_size;
+                lba = cluster_lba(f->fs, f->cluster) + off / 512u;
+            }
+            if (file_write_sector(f, lba, f->sector) != 0) break;
+            f->sector_valid = 0;
+        } else {
+            f->sector_valid = 1;
+        }
     }
-    return 0;
+    if (put) *put = total;
+    return f->error ? -1 : 0;
 }
 
 int fat32_file_sync(fat32_file_t *f)

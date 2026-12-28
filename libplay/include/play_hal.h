@@ -119,6 +119,7 @@ void     hal_display_init(void);
 void     hal_video_test_colour(uint16_t c);
 uint32_t hal_eve_read_reg(uint32_t addr);
 uint8_t hal_spi2_xfer(uint8_t b);   /* synchronous SPI2 byte (hal_display.c) */
+int     hal_spi2_write_buf(const uint8_t *buf, uint32_t n); /* FIFO-pipelined TX */
 extern volatile uint32_t hal_spi2_timeouts;
 int      hal_display_probe(void);   /* 1 = REG_ID 0x7C, 0 = dead/absent */
 int      hal_display_check(void);   /* same, with health counters */

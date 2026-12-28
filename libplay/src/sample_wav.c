@@ -86,6 +86,8 @@ int sample_wav_open(sample_wav_t *w, sample_reader_t rd,
             fmt_len = n;
             if (size > n && skip_bytes(w, size - n) != 0)
                 return -1;
+            if ((size & 1u) && skip_bytes(w, 1u) != 0)
+                return -1;
             have_fmt = 1;
         } else if (memcmp(ch, "data", 4) == 0) {
             if (!have_fmt || fmt_len < 16)
@@ -93,8 +95,9 @@ int sample_wav_open(sample_wav_t *w, sample_reader_t rd,
             w->data_left = size;
             break;
         } else {
-            uint32_t skip = size + (size & 1u);
-            if (skip_bytes(w, skip) != 0)
+            if (skip_bytes(w, size) != 0)
+                return -1;
+            if ((size & 1u) && skip_bytes(w, 1u) != 0)
                 return -1;
         }
     }

@@ -210,6 +210,29 @@ static void test_running_status(void)
     midi_parser_init(&par);
     check(midi_parser_feed(&par, 0x40, &got) == 0, "stray data byte ignored");
     check(par.dropped == 1, "stray data byte counted");
+
+    /* Stray 0xF7 outside SysEx cancels running status and any partial message
+     * (MIDI 1.0 System Common rule). */
+    midi_parser_init(&par);
+    midi_parser_feed(&par, 0x90, &got);
+    midi_parser_feed(&par, 60, &got);
+    check(midi_parser_feed(&par, 100, &got) == 1 && got.type == MIDI_MSG_NOTE_ON,
+          "note-on sets running status");
+    check(midi_parser_feed(&par, 0xF7, &got) == 0, "stray 0xF7 dropped");
+    check(par.running_status == 0, "stray 0xF7 clears running status");
+    check(midi_parser_feed(&par, 62, &got) == 0, "data1 after stray 0xF7 ignored");
+    check(midi_parser_feed(&par, 100, &got) == 0,
+          "data2 after stray 0xF7 emits no phantom note-on");
+
+    /* Stray 0xF7 mid-message also clears partial status. */
+    midi_parser_init(&par);
+    midi_parser_feed(&par, 0x90, &got);
+    midi_parser_feed(&par, 60, &got);
+    check(midi_parser_feed(&par, 0xF7, &got) == 0, "mid-msg 0xF7 dropped");
+    check(par.status == 0 && par.running_status == 0 && par.data_count == 0,
+          "mid-msg 0xF7 clears partial message");
+    check(midi_parser_feed(&par, 100, &got) == 0,
+          "trailing data after mid-msg 0xF7 emits nothing");
 }
 
 static void test_realtime(void)
@@ -343,7 +366,7 @@ static void test_usb_cin_roundtrip(void)
         { .type = MIDI_MSG_RESET },
     };
     const uint8_t expected_cin[] = {
-        0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0x3, 0x2, 0x2, 0x2,
+        0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0xE, 0x3, 0x2, 0x2, 0x5,
         0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
     };
     const uint8_t sysex[] = { 0xF0, 0x01, 0x02, 0x03, 0xF7 };
@@ -434,7 +457,23 @@ static void test_usb_malformed(void)
           "CIN 6 without a final F7 is malformed");
     check(midi_usb_decode(&par, 0, (const uint8_t[]){ 0x0F, 0x90, 0, 0 }, &got) == -1,
           "CIN F with a channel status is malformed");
-    check(par.malformed >= 6u, "malformed packets are counted");
+    check(midi_usb_decode(&par, 0, (const uint8_t[]){ 0x02, 0xF6, 0, 0 }, &got) == -1,
+          "CIN 2 with 1-byte Tune Request 0xF6 is malformed");
+    check(par.malformed >= 7u, "malformed packets are counted");
+
+    /* Spec-compliant CIN 5 Tune Request (0xF6) decodes cleanly. */
+    midi_parser_init(&par);
+    check(midi_usb_decode(&par, 0, (const uint8_t[]){ 0x05, 0xF6, 0, 0 }, &got) == 1 &&
+          got.type == MIDI_MSG_TUNE_REQUEST,
+          "CIN 5 with 0xF6 decodes as Tune Request");
+
+    /* CIN 5 Tune Request also aborts an unfinished SysEx cleanly. */
+    midi_parser_init(&par);
+    check(midi_usb_decode(&par, 0, (const uint8_t[]){ 0x04, 0xF0, 0x01, 0x02 }, &got) == 0,
+          "open SysEx waits");
+    check(midi_usb_decode(&par, 0, (const uint8_t[]){ 0x05, 0xF6, 0, 0 }, &got) == 1 &&
+          got.type == MIDI_MSG_TUNE_REQUEST && !par.in_sysex,
+          "CIN 5 with 0xF6 aborts open SysEx and emits Tune Request");
 }
 
 static void test_garbage(void)

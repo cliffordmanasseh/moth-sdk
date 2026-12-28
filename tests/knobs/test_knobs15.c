@@ -103,6 +103,23 @@ static void test_take_caps_backlog(void)
     CHECK(takes >= 3, "spread over %d takes", takes);
 }
 
+static void test_wrap_deadband(void)
+{
+    hal_knobs15_init();
+    /* Prime near 4095: encoder_map_ab(200, 2041) == 4092. */
+    CHECK(hal_knobs15_update(5, 200, 2041) == 0, "prime wrap hi");
+    CHECK(hal_knobs15_get(5)->value == 4092, "hi val %u",
+          hal_knobs15_get(5)->value);
+    /* encoder_map_ab(200, 2047) == 0 -> wrapped diff +4 < 16: ignored! */
+    CHECK(hal_knobs15_update(5, 200, 2047) == 0, "wrap jitter step");
+    CHECK(hal_knobs15_get(5)->value == 4092, "wrap jitter bypassed deadband: %u",
+          hal_knobs15_get(5)->value);
+    /* encoder_map_ab(200, 2077) == 14 -> wrapped diff +18 >= 16: accepted! */
+    (void)hal_knobs15_update(5, 200, 2077);
+    CHECK(hal_knobs15_get(5)->value == 14, "wrap move rejected: %u",
+          hal_knobs15_get(5)->value);
+}
+
 int main(void)
 {
     test_init();
@@ -110,6 +127,7 @@ int main(void)
     test_delta();
     test_take_accumulates();
     test_take_caps_backlog();
+    test_wrap_deadband();
     if (failures) {
         printf("knob15-test: %d failures\n", failures);
         return 1;

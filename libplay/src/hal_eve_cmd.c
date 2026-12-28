@@ -29,8 +29,14 @@
 #define EVE_CMD_BEGIN_TIMEOUT_US  50000u
 #define EVE_CMD_SPACE_TIMEOUT_US  50000u
 
+#ifndef DWT_CYCCNT
+#define DWT_DEMCR  (*(volatile uint32_t *)0xE000EDFCu)
 #define DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)
 #define DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)
+#endif
+
+#define EVE_CMDB_BURST_WORDS 64u
+#define EVE_CMDB_BURST_BYTES (EVE_CMDB_BURST_WORDS * 4u)
 
 static uint16_t cmd_off;         /* next RAM_CMD byte, 0 .. 0xFFF */
 static uint16_t cmd_published;   /* last REG_CMD_WRITE value */
@@ -48,6 +54,14 @@ static int cmdb_active;
 static uint32_t cmdb_space;      /* cached REG_CMDB_SPACE */
 static uint32_t cmdb_bytes;
 static uint32_t cmdb_spi_to0;
+static uint8_t  cmdb_tx[3u + EVE_CMDB_BURST_BYTES];
+static uint32_t cmdb_buf_bytes;
+
+/* Overridden by hal_ui.c so resetting the command writer also drops dl_active
+ * without forcing non-UI apps to link hal_ui.o. */
+#ifndef HAL_UI_ON_CMD_RESET_OVERRIDE
+__attribute__((weak)) void hal_ui_on_cmd_reset(void) { }
+#endif
 
 static hal_eve_cmd_status_t cmd_status;
 volatile uint32_t hal_eve_cmd_faults;
@@ -57,14 +71,26 @@ static void cs_low(void)  { GPIOD->GPIOD_PCOR = (1u << 15); }
 static void cs_high(void)
 {
     GPIOD->GPIOD_PSOR = (1u << 15);
-    /* FT81x needs a real CS-high time between frames; back-to-back GPIO
-     * writes at 180 MHz can be shorter than the datasheet minimum. */
-    for (volatile int i = 0; i < 20; i++) { }
+    /* FT81x tCSH min is 20 ns (~3.6 cycles at 180 MHz); 10 nops gives >=55 ns. */
+#if defined(__arm__)
+    __asm volatile (
+        "nop\n nop\n nop\n nop\n nop\n"
+        "nop\n nop\n nop\n nop\n nop\n"
+        ::: "memory");
+#endif
 }
 
 static void delay_ms(int ms)
 {
-    for (volatile int i = 0; i < ms * 180000; i++) { }
+    if (ms <= 0) return;
+    if ((DWT_CTRL & 1u) == 0u) {
+        DWT_DEMCR |= 0x01000000u;            /* TRCENA */
+        DWT_CTRL |= 1u;                      /* CYCCNTENA */
+    }
+    for (int i = 0; i < ms; i++) {
+        uint32_t t0 = DWT_CYCCNT;
+        while ((uint32_t)(DWT_CYCCNT - t0) < 180000u) { }
+    }
 }
 
 static void put8(uint8_t b) { (void)hal_spi2_xfer(b); }
@@ -426,6 +452,10 @@ int eve_cmd_end(void)
 
 void eve_cmd_engine_reset(void)
 {
+    int was_cmd = cmd_active;
+    int was_cmdb = cmdb_active;
+
+    hal_eve_busy_enter();
     close_frame();
     write_reg(EVE_REG_CPURESET, 1);
     delay_ms(5);
@@ -445,14 +475,22 @@ void eve_cmd_engine_reset(void)
     cmdb_active = 0;
     cmdb_space = 0;
     cmdb_bytes = 0;
+    cmdb_buf_bytes = 0;
     cmd_status.active = 0;
     cmd_status.error = 0;
     cmd_status.off = 0;
     cmd_status.published = 0;
+    hal_ui_on_cmd_reset();
+    if (was_cmd) hal_eve_busy_leave();
+    if (was_cmdb) hal_eve_busy_leave();
+    hal_eve_busy_leave();
 }
 
 void eve_cmd_reset(void)
 {
+    int was_cmd = cmd_active;
+    int was_cmdb = cmdb_active;
+
     close_frame();
     cmd_off = 0;
     cmd_published = 0;
@@ -465,10 +503,14 @@ void eve_cmd_reset(void)
     cmdb_active = 0;
     cmdb_space = 0;
     cmdb_bytes = 0;
+    cmdb_buf_bytes = 0;
     cmd_status.active = 0;
     cmd_status.error = 0;
     cmd_status.off = 0;
     cmd_status.published = 0;
+    hal_ui_on_cmd_reset();
+    if (was_cmd) hal_eve_busy_leave();
+    if (was_cmdb) hal_eve_busy_leave();
 }
 
 static uint32_t read_cmdb_space(void)
@@ -509,10 +551,17 @@ int eve_cmdb_begin(void)
     if (read_cmd_read() == 0xFFFu) {
         eve_cmd_recover();
         space = read_cmdb_space();
+        if (space > EVE_RAM_CMD_SIZE) {
+            cmd_status.busy++;
+            cmd_status.error = 1;
+            hal_eve_busy_leave();
+            return -1;
+        }
     }
 
     cmdb_space = space;
     cmdb_bytes = 0;
+    cmdb_buf_bytes = 0;
     cmdb_active = 1;
     cmdb_spi_to0 = hal_spi2_timeouts;
     cmd_start_cycles = DWT_CYCCNT;
@@ -545,6 +594,62 @@ static int cmdb_ensure(uint32_t need)
     }
 }
 
+static int cmdb_flush(void)
+{
+    uint32_t off = 0u;
+    while (off < cmdb_buf_bytes) {
+        uint32_t rem = cmdb_buf_bytes - off;
+        if (cmd_status.error) {
+            cmdb_buf_bytes = 0u;
+            return -1;
+        }
+        if (hal_spi2_timeouts != cmdb_spi_to0) {
+            cmd_status.busy++;
+            cmd_status.error = 1;
+            cmdb_buf_bytes = 0u;
+            return -1;
+        }
+        if (cmdb_ensure(4u) != 0) {
+            cmdb_buf_bytes = 0u;
+            return -1;
+        }
+        if (hal_spi2_timeouts != cmdb_spi_to0) {
+            cmd_status.busy++;
+            cmd_status.error = 1;
+            cmdb_buf_bytes = 0u;
+            return -1;
+        }
+        uint32_t chunk = cmdb_space & ~3u;
+        if (chunk > rem) chunk = rem;
+        if (chunk == 0u) {
+            cmd_status.busy++;
+            cmd_status.error = 1;
+            cmdb_buf_bytes = 0u;
+            return -1;
+        }
+        /* For off > 0, bytes cmdb_tx[off..off+2] were already sent in the
+         * previous burst, so staging the 3-byte REG_CMDB_WRITE header right
+         * before cmdb_tx[3+off..] avoids any extra copy. */
+        uint8_t *p = &cmdb_tx[off];
+        p[0] = 0xB0u;
+        p[1] = 0x25u;
+        p[2] = 0x78u;
+        cs_low();
+        int rc = hal_spi2_write_buf(p, 3u + chunk);
+        cs_high();
+        if (rc != 0 || hal_spi2_timeouts != cmdb_spi_to0) {
+            cmd_status.busy++;
+            cmd_status.error = 1;
+            cmdb_buf_bytes = 0u;
+            return -1;
+        }
+        cmdb_space -= chunk;
+        off += chunk;
+    }
+    cmdb_buf_bytes = 0u;
+    return 0;
+}
+
 void eve_cmdb_word(uint32_t word)
 {
     if (!cmdb_active) {
@@ -558,22 +663,33 @@ void eve_cmdb_word(uint32_t word)
     if (hal_spi2_timeouts != cmdb_spi_to0) {
         cmd_status.busy++;
         cmd_status.error = 1;
+        cmdb_buf_bytes = 0u;
         return;
     }
-    if (cmdb_ensure(4u) != 0)
-        return;
+    if (cmdb_buf_bytes + 4u > EVE_CMDB_BURST_BYTES) {
+        if (cmdb_flush() != 0)
+            return;
+    }
 
-    cs_low();
-    put8(0xB0); put8(0x25); put8(0x78);     /* REG_CMDB_WRITE */
-    put8((uint8_t)word);
-    put8((uint8_t)(word >> 8));
-    put8((uint8_t)(word >> 16));
-    put8((uint8_t)(word >> 24));
-    cs_high();
-
-    cmdb_space -= 4u;
+    uint8_t *dst = &cmdb_tx[3u + cmdb_buf_bytes];
+    dst[0] = (uint8_t)word;
+    dst[1] = (uint8_t)(word >> 8);
+    dst[2] = (uint8_t)(word >> 16);
+    dst[3] = (uint8_t)(word >> 24);
+    cmdb_buf_bytes += 4u;
     cmdb_bytes += 4u;
     cmd_status.off = cmdb_bytes;
+}
+
+void eve_cmdb_write_burst(const uint32_t *words, uint32_t n)
+{
+    if (words == 0 || n == 0u)
+        return;
+    for (uint32_t i = 0u; i < n; i++) {
+        eve_cmdb_word(words[i]);
+        if (cmd_status.error)
+            return;
+    }
 }
 
 void eve_cmdb_str(const char *s)
@@ -610,6 +726,10 @@ int eve_cmdb_end(void)
 {
     if (!cmdb_active)
         return cmd_status.error ? -1 : 0;
+    if (!cmd_status.error && cmdb_buf_bytes > 0u)
+        (void)cmdb_flush();
+    else
+        cmdb_buf_bytes = 0u;
     cmdb_active = 0;
     cmd_status.active = 0;
     if (cmd_status.error || hal_spi2_timeouts != cmdb_spi_to0) {
@@ -682,8 +802,8 @@ void hal_eve_cmd_get_status(hal_eve_cmd_status_t *out)
     if (!out)
         return;
     *out = cmd_status;
-    out->active = (uint32_t)cmd_active;
-    out->error = (uint32_t)cmd_error;
+    out->active = (uint32_t)(cmd_active || cmdb_active);
+    out->error = (uint32_t)(cmd_error || cmd_status.error);
     out->off = cmd_off;
     out->published = cmd_published;
 }
@@ -703,7 +823,7 @@ void hal_eve_cmd_clear_status(void)
     cmd_status.max_dl = 0;
     cmd_status.cmdb_space = 0;
     cmd_status.cmdb_ok = 0;
-    cmd_status.active = (uint32_t)cmd_active;
+    cmd_status.active = (uint32_t)(cmd_active || cmdb_active);
     cmd_status.error = (uint32_t)cmd_error;
     cmd_status.off = cmd_off;
     cmd_status.published = cmd_published;

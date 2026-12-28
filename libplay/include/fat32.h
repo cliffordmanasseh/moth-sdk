@@ -74,8 +74,8 @@ int fat32_rename(fat32_t *fs, const char *oldpath, const char *newname);
 int fat32_unlink(fat32_t *fs, const char *path);
 int fat32_exists(fat32_t *fs, const char *path);
 
-/* Streaming file API: one 512-byte sector per call.  The caller drives it
- * from the main loop; `put`/`got` report the bytes handled by this call.
+/* Streaming file API: transfers up to `n` bytes per call.  The caller drives
+ * it from the main loop; `put`/`got` report the bytes handled by this call.
  * The write grows the file and updates the directory size at close. */
 typedef struct {
     fat32_t *fs;

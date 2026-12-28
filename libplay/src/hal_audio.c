@@ -69,6 +69,7 @@ volatile uint32_t hal_audio_buffer_addr = (uint32_t)audio_buf;
 volatile uint32_t hal_audio_irq_count;
 volatile uint32_t hal_audio_cb_count;
 volatile uint32_t hal_audio_underruns;
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
 volatile uint32_t hal_audio_cb_cycles_last;
 volatile uint32_t hal_audio_cb_cycles_max;
 volatile uint32_t hal_audio_cb_cycles_min;
@@ -81,8 +82,26 @@ volatile uint32_t hal_audio_isr_cycles_last;
 volatile uint32_t hal_audio_isr_cycles_max;
 volatile uint32_t hal_audio_isr_cycles_min;
 volatile uint32_t hal_audio_isr_cycles_sum;
+#endif
 volatile uint32_t hal_audio_codec_id;
 volatile uint32_t hal_audio_codec_rc;
+
+#define I2S0_TCSR_W1C_MASK (I2S0_I2S0_TCSR_FEF_MASK | \
+                            I2S0_I2S0_TCSR_SEF_MASK | \
+                            I2S0_I2S0_TCSR_WSF_MASK)
+
+static inline int32_t ssat16(int32_t x)
+{
+#if defined(__arm__) || defined(__thumb__)
+    int32_t out;
+    __asm__("ssat %0, #16, %1" : "=r"(out) : "r"(x));
+    return out;
+#else
+    if (x > 32767) return 32767;
+    if (x < -32768) return -32768;
+    return x;
+#endif
+}
 
 /* eDMA transfer control descriptor (MK66F18 32-byte hardware TCD layout). */
 typedef struct {
@@ -238,6 +257,20 @@ static void dwt_init(void)
     DWT_CTRL |= DWT_CTRL_CYCCNTENA;
 }
 
+static inline void gain_ramp_update(uint32_t target)
+{
+#if defined(__arm__) || defined(__thumb__)
+    uint32_t pm;
+    __asm volatile("mrs %0, primask\n\tcpsid i" : "=r"(pm) :: "memory");
+#endif
+    out_target_q15 = target;
+    out_step_q15 = audio_out_ramp_step(out_gain_q15, target,
+                                       AUDIO_OUT_RAMP_FRAMES);
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile("msr primask, %0" :: "r"(pm) : "memory");
+#endif
+}
+
 void hal_audio_output_set_db(float db)
 {
     if (db < AUDIO_OUT_DB_MIN) db = AUDIO_OUT_DB_MIN;
@@ -245,17 +278,13 @@ void hal_audio_output_set_db(float db)
     out_last_db = db;
     if (out_muted)
         return;
-    out_target_q15 = audio_out_db_to_q15(db);
-    out_step_q15 = audio_out_ramp_step(out_gain_q15, out_target_q15,
-                                       AUDIO_OUT_RAMP_FRAMES);
+    gain_ramp_update(audio_out_db_to_q15(db));
 }
 
 void hal_audio_output_mute(int mute)
 {
     out_muted = mute ? 1u : 0u;
-    out_target_q15 = mute ? 0u : audio_out_db_to_q15(out_last_db);
-    out_step_q15 = audio_out_ramp_step(out_gain_q15, out_target_q15,
-                                       AUDIO_OUT_RAMP_FRAMES);
+    gain_ramp_update(mute ? 0u : audio_out_db_to_q15(out_last_db));
 }
 
 void hal_audio_output_select(uint32_t mask)
@@ -279,6 +308,7 @@ float hal_audio_output_db(void)
 
 void hal_audio_reset_stats(void)
 {
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
     hal_audio_cb_cycles_min = 0xFFFFFFFFu;
     hal_audio_cb_cycles_max = 0;
     hal_audio_cb_cycles_sum = 0;
@@ -288,6 +318,7 @@ void hal_audio_reset_stats(void)
     hal_audio_isr_cycles_min = 0xFFFFFFFFu;
     hal_audio_isr_cycles_max = 0;
     hal_audio_isr_cycles_sum = 0;
+#endif
 }
 
 void hal_audio_start(hal_audio_cb cb)
@@ -365,6 +396,7 @@ void hal_audio_start(hal_audio_cb cb)
     dwt_init();
 }
 
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
 static uint32_t audio_block_cycles(void)
 {
     return (uint32_t)(((uint64_t)HAL_BLOCK_FRAMES * 180000000ull) /
@@ -392,10 +424,11 @@ uint32_t hal_audio_load_min(void)
     if (block_cycles == 0 || hal_audio_cb_cycles_min == 0xFFFFFFFFu) return 0;
     return (hal_audio_cb_cycles_min * 10000u) / block_cycles;
 }
+#endif
 
-/* Fill the 512-byte half that the DMA is NOT reading: compare the DMA source
- * address against the buffer midpoint; if below it, fill the upper half,
- * otherwise fill the lower half. */
+/* Fill the 512-byte half that the DMA is NOT reading: sample TCD->sar at
+ * ISR entry (before callback() can overrun into the next half-buffer), then
+ * detect CPU deadline overruns if DMA_INT re-asserted during this block. */
 void hal_dma0_handler(void)
 {
     uint32_t irq_t0 = HAL_DWT_CYCCNT;
@@ -404,50 +437,72 @@ void hal_dma0_handler(void)
         DMA->DMA_CINT = DMA_CHANNEL;
         hal_audio_irq_count++;
 
+        int underrun = 0;
         uint32_t tcsr = I2S0->I2S0_TCSR;
-        if (tcsr & (I2S0_I2S0_TCSR_FEF_MASK | I2S0_I2S0_TCSR_FWF_MASK)) {
+        /* FWF (bit 17) is read-only normal FIFO watermark status, not an error.
+         * Clear only FEF without disturbing SEF/WSF W1C bits. */
+        if (tcsr & I2S0_I2S0_TCSR_FEF_MASK) {
+            underrun = 1;
             hal_audio_underruns++;
-            I2S0->I2S0_TCSR = tcsr | I2S0_I2S0_TCSR_FEF_MASK |
-                              I2S0_I2S0_TCSR_FWF_MASK;
+            I2S0->I2S0_TCSR = (tcsr & ~I2S0_TCSR_W1C_MASK) |
+                              I2S0_I2S0_TCSR_FEF_MASK;
         }
 
+        /* Sample DMA source address BEFORE callback() so a >2.9 ms overrun
+         * still writes the half DMA just finished rather than clobbering the
+         * next block's half. */
+        uint32_t src = TCD->sar;
+        uint32_t mid = (uint32_t)audio_buf + BUFFER_BYTES / 2u;
+        int16_t *dst = (src < mid)
+            ? (int16_t *)mid
+            : (int16_t *)audio_buf;
+
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
         uint32_t isr0 = DWT_CYCCNT;
+#endif
         if (callback) {
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
             uint32_t t0 = DWT_CYCCNT;
+#endif
             callback(l, r, HAL_BLOCK_FRAMES);
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
             uint32_t dt = DWT_CYCCNT - t0;
             hal_audio_cb_cycles_last = dt;
             hal_audio_cb_cycles_sum += dt;
             if (dt > hal_audio_cb_cycles_max) hal_audio_cb_cycles_max = dt;
             if (dt < hal_audio_cb_cycles_min) hal_audio_cb_cycles_min = dt;
+#endif
             hal_audio_cb_count++;
 
-            uint32_t src = TCD->sar;
-            uint32_t mid = (uint32_t)audio_buf + BUFFER_BYTES / 2u;
-            int16_t *dst = (src < mid)
-                ? (int16_t *)mid
-                : (int16_t *)audio_buf;
-
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
             uint32_t c0 = DWT_CYCCNT;
+#endif
             uint32_t g = out_gain_q15;
             uint32_t gtarget = out_target_q15;
-            uint32_t gstep = out_step_q15;
-            float gscale = 32767.0f * ((float)g / 32768.0f);
-            for (size_t i = 0; i < HAL_BLOCK_FRAMES; i++) {
-                float lf = l[i] * gscale;
-                float rf = r[i] * gscale;
-                int32_t a = (int32_t)lf;
-                int32_t b = (int32_t)rf;
-                if (a >  32767) a =  32767;
-                if (a < -32768) a = -32768;
-                if (b >  32767) b =  32767;
-                if (b < -32768) b = -32768;
-                dst[i * 2 + 0] = (int16_t)a;
-                dst[i * 2 + 1] = (int16_t)b;
-                g = audio_out_ramp_next(g, gtarget, gstep);
-                gscale = 32767.0f * ((float)g / 32768.0f);
+            if (g == gtarget) {
+                float gscale = 32767.0f * ((float)g / 32768.0f);
+                for (size_t i = 0; i < HAL_BLOCK_FRAMES; i++) {
+                    int32_t a = ssat16((int32_t)(l[i] * gscale));
+                    int32_t b = ssat16((int32_t)(r[i] * gscale));
+                    uint32_t packed = ((uint32_t)(uint16_t)b << 16) |
+                                      (uint16_t)a;
+                    memcpy(&dst[i * 2], &packed, sizeof packed);
+                }
+            } else {
+                uint32_t gstep = out_step_q15;
+                float gscale = 32767.0f * ((float)g / 32768.0f);
+                for (size_t i = 0; i < HAL_BLOCK_FRAMES; i++) {
+                    int32_t a = ssat16((int32_t)(l[i] * gscale));
+                    int32_t b = ssat16((int32_t)(r[i] * gscale));
+                    uint32_t packed = ((uint32_t)(uint16_t)b << 16) |
+                                      (uint16_t)a;
+                    memcpy(&dst[i * 2], &packed, sizeof packed);
+                    g = audio_out_ramp_next(g, gtarget, gstep);
+                    gscale = 32767.0f * ((float)g / 32768.0f);
+                }
+                out_gain_q15 = g;
             }
-            out_gain_q15 = g;
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
             uint32_t cdt = DWT_CYCCNT - c0;
             hal_audio_convert_cycles_last = cdt;
             hal_audio_convert_cycles_sum += cdt;
@@ -455,12 +510,20 @@ void hal_dma0_handler(void)
                 hal_audio_convert_cycles_max = cdt;
             if (cdt < hal_audio_convert_cycles_min)
                 hal_audio_convert_cycles_min = cdt;
+#endif
         }
+        /* Detect a CPU deadline overrun: DMA wrapped and re-asserted DMA_INT
+         * before this ISR finished.  Leave DMA_INT pending for immediate
+         * re-entry on the opposite half-buffer. */
+        if (!underrun && (DMA->DMA_INT & (1u << DMA_CHANNEL)))
+            hal_audio_underruns++;
+#ifndef HAL_AUDIO_NO_CYCLE_STATS
         uint32_t idt = DWT_CYCCNT - isr0;
         hal_audio_isr_cycles_last = idt;
         hal_audio_isr_cycles_sum += idt;
         if (idt > hal_audio_isr_cycles_max) hal_audio_isr_cycles_max = idt;
         if (idt < hal_audio_isr_cycles_min) hal_audio_isr_cycles_min = idt;
+#endif
     }
     hal_irq_cost_add(HAL_IRQ_DMA_AUDIO, HAL_DWT_CYCCNT - irq_t0);
 }

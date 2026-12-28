@@ -66,6 +66,7 @@ int  eve_cmd_idle(void);      /* 1 = READ==WRITE, 0 = running, -1 = fault */
 int  eve_cmd_cmdb_available(void);
 int  eve_cmdb_begin(void);
 void eve_cmdb_word(uint32_t word);
+void eve_cmdb_write_burst(const uint32_t *words, uint32_t n);
 void eve_cmdb_str(const char *s);
 int  eve_cmdb_end(void);
 int  eve_cmdb_wait_idle(uint32_t timeout_us);

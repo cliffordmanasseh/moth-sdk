@@ -56,7 +56,7 @@ static const uint8_t init_seq[][2] = {
 static hal_keypad_status_t kp;
 static volatile uint32_t keypad_irq_count;
 static volatile uint32_t keypad_irq_pending;
-static uint32_t keypad_retry_at_ms;
+static uint32_t keypad_retry_at_ms[2];
 static int keypad_irq_armed;
 
 static int poll_expired(uint32_t t0)
@@ -127,7 +127,8 @@ void hal_keypad_init(void)
     kp.ready = 0;
     kp.cfg[0] = kp.cfg[1] = 0;
     keypad_irq_pending = 0;
-    keypad_retry_at_ms = 0;
+    keypad_retry_at_ms[0] = 0;
+    keypad_retry_at_ms[1] = 0;
 
     keypad_int_config();
 
@@ -237,18 +238,27 @@ int hal_keypad_poll(void)
     if (!keypad_irq_armed)
         return 0;
 
-    /* After a bus error, back off briefly instead of spending the full
-     * budget on every main-loop pass. */
-    if ((int32_t)(hal_millis() - keypad_retry_at_ms) < 0)
+    /* Back off only the chip whose independent I2C bus errored. */
+    uint32_t now = hal_millis();
+    uint32_t active_mask = 0;
+    if ((int32_t)(now - keypad_retry_at_ms[0]) >= 0)
+        active_mask |= KEYPAD_INT_BIT0;
+    if ((int32_t)(now - keypad_retry_at_ms[1]) >= 0)
+        active_mask |= KEYPAD_INT_BIT1;
+    if (active_mask == 0)
         return 0;
 
-    /* Non-atomic read-then-clear: a PORTE edge between these two statements
-     * can set a bit that this read misses.  That is safe because the TCA INT
-     * line is still low (INT_STAT has not been cleared yet), so the next poll
-     * sees the pin and drains the FIFO; the flag is only an accelerator for a
-     * pulse that arrived and released before this pass. */
-    uint32_t pend = keypad_irq_pending;
-    keypad_irq_pending = 0;
+    /* Clear only the active chips' pending flags so a backed-off chip does
+     * not lose a latched falling-edge hint before its backoff expires. */
+#if KEYPAD_HW
+    uint32_t primask;
+    __asm volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask) :: "memory");
+#endif
+    uint32_t pend = keypad_irq_pending & active_mask;
+    keypad_irq_pending &= ~active_mask;
+#if KEYPAD_HW
+    __asm volatile("msr primask, %0" :: "r"(primask) : "memory");
+#endif
 
 #if KEYPAD_HW
     uint32_t pins = GPIOE->GPIOE_PDIR;
@@ -262,9 +272,10 @@ int hal_keypad_poll(void)
     uint32_t old_timeout = hal_i2c_get_timeout_us();
     hal_i2c_set_timeout_us(150);
 
-    int failed = 0;
     for (uint8_t chip = 0; chip < 2; chip++) {
         uint32_t bit = (chip == 0) ? KEYPAD_INT_BIT0 : KEYPAD_INT_BIT1;
+        if ((active_mask & bit) == 0)
+            continue;
 
         /* INT is active low.  The ISR flag covers a pulse that arrived and
          * was already released before this pass. */
@@ -273,19 +284,18 @@ int hal_keypad_poll(void)
 
         int rc = keypad_drain(chip, &events, t0);
         if (rc < 0) {
-            failed = 1;
-            break;
+            kp.errors++;
+            kp.last_error = hal_debug_i2c[2];
+            keypad_retry_at_ms[chip] = now + KEYPAD_RETRY_MS;
+            continue;
         }
+        if (rc == 1)
+            break;
     }
 
     hal_i2c_set_timeout_us(old_timeout);
 
-    if (failed) {
-        kp.errors++;
-        kp.last_error = hal_debug_i2c[2];
-        keypad_retry_at_ms = hal_millis() + KEYPAD_RETRY_MS;
-    }
-
+    kp.events += (uint32_t)events;
     kp.recoveries = hal_debug_i2c[1];
     uint32_t us = poll_elapsed_us(t0);
     kp.last_poll_us = us;
