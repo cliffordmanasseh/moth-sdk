@@ -50,16 +50,39 @@ static uint8_t debounce[BTN_CHANNELS];
 static uint32_t last_scan_ms;
 static int mux_ready;
 
-/* Pipeline state.  pending_code is the code whose mux is selected and whose
- * ADC conversion is in flight; scan_code/scan_axis are the next ones. */
+/* Pipeline state.  pending_code is the mux code selected at the end of the
+ * previous tick so it settles for ~1 ms before sampling; scan_code is next. */
 static uint8_t scan_code;
-static uint8_t scan_axis;       /* 0 = A (logical 50), 1 = B (logical 38) */
 static uint8_t pending_code;
-static uint8_t pending_axis;
-static int pending_valid;
-static uint8_t adc_wait_ticks;
 static volatile uint32_t adc_timeouts;
 static volatile int mux_test_lock;   /* interactive settle check owns the mux */
+
+#define MUX_DEBOUNCE_THRESHOLD 1u    /* 2 consecutive 15 ms samples = 15..29 ms */
+#define MUX_ADC_WAIT_US        50u   /* ~14x normal 3.56 us ADC1 conversion */
+
+#if defined(__arm__) || defined(__thumb__)
+#define MUX_DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)
+#define MUX_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)
+#endif
+
+static int mux_wait_adc_ready(void)
+{
+#if defined(__arm__) || defined(__thumb__)
+    if (MUX_DWT_CTRL & 1u) {
+        uint32_t t0 = MUX_DWT_CYCCNT;
+        while ((uint32_t)(MUX_DWT_CYCCNT - t0) < MUX_ADC_WAIT_US * 180u) {
+            if (hal_knobs_adc_ready())
+                return 1;
+        }
+        return hal_knobs_adc_ready();
+    }
+#endif
+    for (int i = 0; i < 10000; i++) {
+        if (hal_knobs_adc_ready())
+            return 1;
+    }
+    return hal_knobs_adc_ready();
+}
 
 static void build_button_for_code(void)
 {
@@ -110,17 +133,12 @@ void hal_buttons_mux_init(void)
     hal_knobs_init();
 
     scan_code = 1;
-    scan_axis = 1;
     pending_code = 0;
-    pending_axis = 0;
-    pending_valid = 0;
-    adc_wait_ticks = 0;
     adc_timeouts = 0;
 
+    /* Select code 0 and let it settle until the next 1 ms tick before any
+     * button read or ADC conversion. */
     mux_select_code(0);
-    if (hal_knobs_adc_start(HAL_KNOBS15_ADC_A) == 0)
-        pending_valid = 1;
-
     mux_ready = 1;
 }
 
@@ -136,13 +154,13 @@ static int mux_button_sample(uint8_t ch)
     int events = 0;
 
     if (raw == last_raw[ch]) {
-        if (debounce[ch] < 3) debounce[ch]++;
+        if (debounce[ch] < MUX_DEBOUNCE_THRESHOLD) debounce[ch]++;
     } else {
         last_raw[ch] = raw;
         debounce[ch] = 0;
     }
 
-    if (debounce[ch] >= 3 && stable[ch] != raw) {
+    if (debounce[ch] >= MUX_DEBOUNCE_THRESHOLD && stable[ch] != raw) {
         stable[ch] = raw;
         hal_input_push(HAL_EV_BUTTON, (uint8_t)(8 + ch), raw ? 1 : 0);
         events++;
@@ -159,45 +177,46 @@ int hal_buttons_mux_poll(void)
     last_scan_ms = now;
 
     int events = 0;
+    uint8_t code = pending_code;
 
-    /* Read the code selected on the previous tick.  The ADC has had a full
-     * millisecond; if COCO is not set yet, keep the mux on this code and
-     * check again next tick.  Never spin here. */
-    if (pending_valid) {
-        if (!hal_knobs_adc_ready()) {
-            if (++adc_wait_ticks < 3) {
-                uint8_t ch = button_for_code[pending_code];
-                if (ch != 0xFF) events += mux_button_sample(ch);
-                return events;
-            }
-            adc_timeouts++;
-        }
-
-        uint16_t v = hal_knobs_adc_result();
-        hal_knobs15_set_raw(pending_code, pending_axis, v);
-        pending_valid = 0;
-        adc_wait_ticks = 0;
-    }
-
-    /* The mux is still on pending_code; sample its button line now. */
-    uint8_t ch = button_for_code[pending_code];
+    /* The mux has been sitting on `code` since the end of the previous tick
+     * (~1 ms real settle time): sample its button line, then convert axes A
+     * and B back-to-back on the same settled mux code (~7 us total at 11.25
+     * MHz ADCK, 66.7 Hz full-pair rate per knob). */
+    uint8_t ch = button_for_code[code];
     if (ch != 0xFF) events += mux_button_sample(ch);
 
-    /* Select the next code and start its conversion.  The result is read on
-     * the next tick; the mux gets that tick to settle. */
+    int ok_a = 0, ok_b = 0;
+    uint16_t va = 0, vb = 0;
+    if (hal_knobs_adc_start(HAL_KNOBS15_ADC_A) == 0) {
+        if (mux_wait_adc_ready()) {
+            va = hal_knobs_adc_result();
+            ok_a = 1;
+        } else {
+            (void)hal_knobs_adc_result();
+            adc_timeouts++;
+        }
+    }
+    if (hal_knobs_adc_start(HAL_KNOBS15_ADC_B) == 0) {
+        if (mux_wait_adc_ready()) {
+            vb = hal_knobs_adc_result();
+            ok_b = 1;
+        } else {
+            (void)hal_knobs_adc_result();
+            adc_timeouts++;
+        }
+    }
+    if (ok_a && ok_b) {
+        hal_knobs15_set_raw(code, 0, va);
+        hal_knobs15_set_raw(code, 1, vb);
+    }
+
+    /* Switch PTA25..28 at the end of the tick so the next code gets a full
+     * ~1 ms settle window before it is read. */
     uint8_t next = scan_code;
-    uint8_t axis = scan_axis;
     mux_select_code(next);
     pending_code = next;
-    pending_axis = axis;
-    pending_valid = 0;
-
-    uint8_t adc_ch = axis ? HAL_KNOBS15_ADC_B : HAL_KNOBS15_ADC_A;
-    if (hal_knobs_adc_start(adc_ch) == 0)
-        pending_valid = 1;
-
     scan_code = (uint8_t)((next + 1u) % MUX_CODES);
-    scan_axis = (uint8_t)(axis ^ 1u);
 
     return events;
 }
@@ -235,16 +254,10 @@ int hal_buttons_mux_settle_read(uint8_t code, int axis,
     if (settled)
         *settled = v;
 
-    /* Restart the normal pipeline at code 0, axis A. */
+    /* Restart the normal pipeline at code 0 (settle until the next tick). */
     mux_select_code(0);
     pending_code = 0;
-    pending_axis = 0;
-    pending_valid = 0;
-    if (hal_knobs_adc_start(HAL_KNOBS15_ADC_A) == 0)
-        pending_valid = 1;
     scan_code = 1;
-    scan_axis = 1;
-    adc_wait_ticks = 0;
     mux_test_lock = 0;
     return 0;
 }

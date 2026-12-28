@@ -118,12 +118,14 @@ $(1): build/$(1)
 	./build/$(1)
 endef
 $(eval $(call HOST_TEST,midi-test,tests/midi/test_midi.c libplay/src/midi.c))
+$(eval $(call HOST_TEST,usb-midi-test,tests/midi/test_usb_midi.c libplay/src/midi.c))
 $(eval $(call HOST_TEST,midi-sync-test,tests/midi/test_sync.c libplay/src/midi_sync_core.c))
 $(eval $(call HOST_TEST,audio-out-test,tests/audio/test_output.c libplay/src/audio_out_core.c))
 $(eval $(call HOST_TEST,sample-wav-test,tests/sample/test_sample.c libplay/src/sample_wav.c))
 $(eval $(call HOST_TEST,encoder-test,tests/encoder/test_encoder.c libplay/src/encoder_core.c))
 $(eval $(call HOST_TEST,knob-test,tests/knobs/test_knobs.c libplay/src/hal_knobs_map.c))
 $(eval $(call HOST_TEST,knob15-test,tests/knobs/test_knobs15.c libplay/src/hal_knobs15.c libplay/src/hal_knobs_map.c libplay/src/encoder_core.c))
+$(eval $(call HOST_TEST,input-test,tests/input/test_input.c libplay/src/hal_input.c))
 $(eval $(call HOST_TEST,touch-test,tests/touch/test_touch.c libplay/src/hal_touch.c libplay/src/hal_knobs_map.c))
 $(eval $(call HOST_TEST,led-test,tests/leds/test_leds.c libplay/src/hal_leds.c libplay/src/hal_keypad_map.c))
 build/custom-font-test: tests/ui/test_custom_font.c libplay/src/hal_ui_font.c
@@ -137,6 +139,12 @@ build/ui-test: tests/ui/test_ui.c libplay/src/hal_ui.c
 	$(HOST) $^ -o $@
 ui-test: build/ui-test
 	./build/ui-test
+
+build/eve-cmd-burst-test: tests/ui/test_eve_cmd_burst.c
+	@mkdir -p $(dir $@)
+	$(HOST) $^ -o $@
+eve-cmd-burst-test: build/eve-cmd-burst-test
+	./build/eve-cmd-burst-test
 
 # Card images (64 MiB each) are made here and deleted after each test.
 FAT32_TMP ?= build/test-images
@@ -178,6 +186,11 @@ fat32-atomic-test: build/fat32-atomic-test
 build/fat32-layout-test: tests/fat32/test_layout.c libplay/src/fat32.c
 	@mkdir -p $(dir $@)
 	$(HOST) $^ -o $@
+build/fat32-edge-test: tests/fat32/test_edge.c libplay/src/fat32.c
+	@mkdir -p $(dir $@)
+	$(HOST) $^ -o $@
+fat32-edge-test: build/fat32-edge-test
+	./build/fat32-edge-test
 fat32-layout-test: build/fat32-layout-test
 	@mkdir -p $(FAT32_TMP)/layouts
 	$(PYTHON) tests/fat32/mklayouts.py $(FAT32_TMP)/layouts
@@ -189,8 +202,8 @@ fat32-layout-test: build/fat32-layout-test
 	./build/fat32-layout-test $(FAT32_TMP)/layouts/fat16.img 1
 	rm -rf $(FAT32_TMP)/layouts
 
-test: midi-test midi-sync-test audio-out-test sample-wav-test fat32-stream-test sd-io-test encoder-test knob-test knob15-test touch-test led-test ui-test \
-      custom-font-test fat32-test fat32-atomic-test fat32-layout-test flash-test screenshot-test font-test
+test: midi-test usb-midi-test midi-sync-test audio-out-test sample-wav-test fat32-stream-test sd-io-test encoder-test knob-test knob15-test input-test touch-test led-test ui-test \
+      eve-cmd-burst-test custom-font-test fat32-test fat32-atomic-test fat32-layout-test fat32-edge-test flash-test screenshot-test font-test
 
 flash-test:
 	$(PYTHON) tests/flash/test_flash.py
@@ -223,6 +236,6 @@ clean:
 
 .PHONY: all libplay hello hello-midi selftest audio-sine \
         hello-image selftest-image audio-sine-image images \
-        ui-fonts font-test midi-test encoder-test knob-test knob15-test touch-test \
-        led-test ui-test custom-font-test fat32-test fat32-atomic-test fat32-layout-test flash-test screenshot-test test clean \
+        ui-fonts font-test midi-test usb-midi-test encoder-test knob-test knob15-test input-test touch-test \
+        led-test ui-test eve-cmd-burst-test custom-font-test fat32-test fat32-atomic-test fat32-layout-test fat32-edge-test flash-test screenshot-test test clean \
         sim sim-test sim-golden sim-watch sim-upload-test sim-font-bind flash flash-dry flash-verify flash-permissions

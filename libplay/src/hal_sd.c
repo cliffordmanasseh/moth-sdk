@@ -49,6 +49,13 @@
 #define IRQ_BRR    (1u << 5)
 #define IRQ_BWR    (1u << 4)
 
+/* Command-phase error flags (IRQSTAT bits 16..19): stop waiting as soon as
+ * the eSDHC reports a timeout/CRC/end-bit/index error instead of spinning. */
+#define SD_CMD_ERRORS (SDHC_SDHC_IRQSTAT_CTOE_MASK | \
+                       SDHC_SDHC_IRQSTAT_CCE_MASK  | \
+                       SDHC_SDHC_IRQSTAT_CEBE_MASK | \
+                       SDHC_SDHC_IRQSTAT_CIE_MASK)
+
 /* Data-phase errors that end a multi-block transfer.  AC12E is included for
  * CMD18's auto-CMD12; the single-block paths never set it. */
 #define SD_IRQ_ERRORS (SDHC_SDHC_IRQSTAT_DTOE_MASK | \
@@ -182,21 +189,33 @@ static void sd_fail(uint32_t code, uint32_t block, uint32_t sub,
 }
 
 static uint32_t card_rca;
+static int last_cmd_err;
+
+static void sd_reset_cmd(void)
+{
+    SDHC->SDHC_SYSCTL |= SDHC_SDHC_SYSCTL_RSTC_MASK;
+    for (int i = 0; i < 200000 &&
+         (SDHC->SDHC_SYSCTL & SDHC_SDHC_SYSCTL_RSTC_MASK); i++) ;
+    SDHC->SDHC_IRQSTAT = IRQ_CC | SD_CMD_ERRORS;
+}
 
 volatile uint32_t hal_sd_init_cmd0, hal_sd_init_r7, hal_sd_init_cmd55;
 volatile uint32_t hal_sd_init_ocr, hal_sd_init_rca, hal_sd_init_irq;
 volatile uint32_t hal_sd_init_sub, hal_sd_init_rc;
 
-/* Issue one command, wait for Command Complete, capture the response. */
+/* Issue one command, wait for Command Complete (or a command error flag),
+ * capture the response. */
 static uint32_t cmd(uint32_t index, uint32_t arg, uint32_t rsptyp, uint32_t extra)
 {
     uint64_t t0 = hal_micros();
     hal_deadline_t dt;
     hal_deadline_start(&dt, 0);
     uint32_t loops = 0;
+    last_cmd_err = 0;
 
     /* Command Inhibit must clear before a command is allowed to start. */
     if (!wait_clear_us(&SDHC->SDHC_PRSSTAT, PRS_CIHB, sd_busy_timeout_us, &loops)) {
+        last_cmd_err = 1;
         sd_fail(0xDEADu, 0, 0xC0u | index, loops, t0, &dt);
         return 0xDEADu;
     }
@@ -206,9 +225,13 @@ static uint32_t cmd(uint32_t index, uint32_t arg, uint32_t rsptyp, uint32_t extr
     SDHC->SDHC_CMDARG = arg;
     SDHC->SDHC_XFERTYP = XF_CMDINX(index) | RSPTYP(rsptyp) | extra;
 
-    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC, sd_cmd_timeout_us, &loops)) {
+    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC | SD_CMD_ERRORS,
+                     sd_cmd_timeout_us, &loops) ||
+        (SDHC->SDHC_IRQSTAT & SD_CMD_ERRORS)) {
         hal_debug_sd[10] = SDHC->SDHC_IRQSTAT;
+        last_cmd_err = 1;
         sd_fail(0xDEADu, 0, 0xC0u | index, loops, t0, &dt);
+        sd_reset_cmd();
         return 0xDEADu;
     }
     hal_debug_sd[10] = SDHC->SDHC_IRQSTAT;
@@ -230,13 +253,16 @@ int hal_sd_set_clock(int fast)
     hal_deadline_start(&dt, 0);
     uint32_t loops = 0;
 
-    sd_clock_hz = fast ? 6000000u : 375000u;
+    /* SIM_SOPT2.SDHCSRC=00 selects the 180 MHz core/system clock:
+     *   fast: SDCLKFS=0x01 (/2), DVS=0x3 (/4) -> 0x0000130 = 22.5 MHz
+     *   slow: SDCLKFS=0x10 (/32), DVS=0xE (/15) -> 0x00010E0 = 375 kHz */
+    sd_clock_hz = fast ? 22500000u : 375000u;
     sd_dtocv = dtocv_for(sd_clock_hz, 1500000u);
     sd_timeouts_update();
 
     SDHC->SDHC_SYSCTL &= ~SYS_SDCLKEN;
     uint32_t sys = SDHC->SDHC_SYSCTL & 0xFFF0000Fu;
-    sys |= (fast ? 0x00001E0u : 0x00010E0u);
+    sys |= (fast ? 0x0000130u : 0x00010E0u);
     sys |= (sd_dtocv & 0xFu) << 16;
     SDHC->SDHC_SYSCTL = sys;
     if (!wait_bit_us(&SDHC->SDHC_PRSSTAT, PRS_SDSTB, sd_cmd_timeout_us, &loops)) {
@@ -352,16 +378,24 @@ int hal_sd_init(void)
         hal_debug_sd[1] = cmd55;
         if (cmd55 == 0xDEADu) {
             hal_sd_init_irq = hal_debug_sd[10];
-            if (++timeouts > 5) { hal_sd_init_rc = (uint32_t)-4; return -4; }
+            if (++timeouts > 5) {
+                sd_cmd_timeout_us = 100000u;
+                hal_sd_init_rc = (uint32_t)-4;
+                return -4;
+            }
             for (volatile int i = 0; i < 100000; i++) { }
             continue;
         }
         ocr = cmd(41, 0x40FF8000, RSP_R3, 0);     /* SD_SEND_OP_COND, HCS  */
         hal_sd_init_ocr = ocr;
         hal_debug_sd[2] = ocr;
-        if (ocr == 0xDEADu) {
+        if (last_cmd_err) {
             hal_sd_init_irq = hal_debug_sd[10];
-            if (++timeouts > 5) { hal_sd_init_rc = (uint32_t)-4; return -4; }
+            if (++timeouts > 5) {
+                sd_cmd_timeout_us = 100000u;
+                hal_sd_init_rc = (uint32_t)-4;
+                return -4;
+            }
             for (volatile int i = 0; i < 100000; i++) { }
             continue;
         }
@@ -372,6 +406,7 @@ int hal_sd_init(void)
     hal_sd_init_irq = hal_debug_sd[10];
     /* OCR bit31 is the power-up status: 0 = still busy, 1 = ready. */
     if (!(ocr & 0x80000000u)) {
+        sd_cmd_timeout_us = 100000u;
         hal_sd_init_rc = (uint32_t)-5;
         sd_fail(5, 0, 0xE5, 0, init_t0, &init_dt);
         return -5;
@@ -379,31 +414,67 @@ int hal_sd_init(void)
     hal_debug_sub = 6;                            /* ACMD41 ready */
 
     card_sdhc = (ocr & 0x40000000u) != 0;         /* CCS: block addressing  */
-    cmd(2, 0, RSP_R2, 0);                         /* ALL_SEND_CID           */
+    (void)cmd(2, 0, RSP_R2, 0);                   /* ALL_SEND_CID           */
+    if (last_cmd_err) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-6;
+        return -6;
+    }
     uint32_t rca_rsp = cmd(3, 0, RSP_R1, 0);      /* SEND_RELATIVE_ADDR     */
     uint32_t rca = rca_rsp & 0xFFFF0000u;         /* card-assigned RCA      */
-    card_rca = rca;
     hal_sd_init_rca = rca_rsp;
     hal_debug_sd[3] = rca_rsp;
-    cmd(9, rca, RSP_R2, 0);                       /* SEND_CSD               */
-    cmd(7, rca, RSP_R1, 0);                       /* SELECT_CARD            */
+    if (last_cmd_err || rca == 0u) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-7;
+        return -7;
+    }
+    card_rca = rca;
+    (void)cmd(9, rca, RSP_R2, 0);                 /* SEND_CSD               */
+    if (last_cmd_err) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-8;
+        return -8;
+    }
+    (void)cmd(7, rca, RSP_R1, 0);                 /* SELECT_CARD            */
+    if (last_cmd_err) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-9;
+        return -9;
+    }
     /* DAT0 must show not-busy after the select before the first data
      * command; the first access after power-up is the slow one. */
     uint32_t idle_loops = 0;
     if (!wait_dat_idle(&idle_loops)) {
+        sd_cmd_timeout_us = 100000u;
         sd_fail(6, 0, 0xEB, idle_loops, init_t0, &init_dt);
         hal_sd_init_rc = (uint32_t)-6;
         return -6;
     }
-    /* 4-bit bus at 6 MHz: ACMD6 then PROCTL.DTW=4-bit. */
-    cmd(55, rca, RSP_R1, 0);                      /* APP_CMD                */
-    cmd(6, 2, RSP_R1, 0);                         /* SET_BUS_WIDTH 4-bit    */
+    /* 4-bit bus: ACMD6 then PROCTL.DTW=4-bit. */
+    (void)cmd(55, rca, RSP_R1, 0);                /* APP_CMD                */
+    if (last_cmd_err) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-10;
+        return -10;
+    }
+    (void)cmd(6, 2, RSP_R1, 0);                   /* SET_BUS_WIDTH 4-bit    */
+    if (last_cmd_err) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-10;
+        return -10;
+    }
     SDHC->SDHC_PROCTL = 0x00000022u;              /* DTW=4-bit, EMODE=LE   */
-    cmd(16, 512, RSP_R1, 0);                      /* SET_BLOCKLEN           */
+    (void)cmd(16, 512, RSP_R1, 0);                /* SET_BLOCKLEN           */
+    if (last_cmd_err) {
+        sd_cmd_timeout_us = 100000u;
+        hal_sd_init_rc = (uint32_t)-11;
+        return -11;
+    }
     block_len = 512;
 
     /* Keep initial 375 kHz clock unless the caller explicitly switches to
-     * 6 MHz via hal_sd_set_clock(1). */
+     * fast Default Speed via hal_sd_set_clock(1). */
     hal_debug_sub = 7;                            /* card selected, 375 kHz */
     sd_cmd_timeout_us = 100000;                   /* normal command timeout */
 
@@ -478,7 +549,9 @@ int hal_sd_read_block(uint32_t block, void *dst)
     SDHC->SDHC_CMDARG = arg;
     SDHC->SDHC_XFERTYP = XF_CMDINX(17) | RSPTYP(RSP_R1) |
                          XF_DPSEL | XF_DTDSEL;        /* no DMA: PIO */
-    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC, sd_cmd_timeout_us, &loops)) {
+    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC | SD_CMD_ERRORS,
+                     sd_cmd_timeout_us, &loops) ||
+        (SDHC->SDHC_IRQSTAT & SD_CMD_ERRORS)) {
         hal_debug_sd[1] = 0;
         hal_debug_sd[2] = 0xE2;
         hal_debug_sd[3] = SDHC->SDHC_IRQSTAT;
@@ -486,6 +559,7 @@ int hal_sd_read_block(uint32_t block, void *dst)
         hal_debug_sd[5] = SDHC->SDHC_PRSSTAT;
         hal_debug_sd[6] = block;
         sd_fail(2, block, 0xE2, loops, t0, &dt);
+        sd_reset_cmd();
         return -2;
     }
 
@@ -631,8 +705,9 @@ int hal_sd_read_blocks(uint32_t block, void *dst, uint32_t count)
     SDHC->SDHC_XFERTYP = XF_CMDINX(18) | RSPTYP(RSP_R1) |
                          XF_DPSEL | XF_DTDSEL | XF_MSBSEL | XF_BCEN |
                          XF_AC12EN;
-    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC, sd_cmd_timeout_us,
-                     &loops)) {
+    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC | SD_CMD_ERRORS,
+                     sd_cmd_timeout_us, &loops) ||
+        (SDHC->SDHC_IRQSTAT & SD_CMD_ERRORS)) {
         hal_debug_sd[1] = 0;
         hal_debug_sd[2] = 0xE2;
         hal_debug_sd[3] = SDHC->SDHC_IRQSTAT;
@@ -640,6 +715,7 @@ int hal_sd_read_blocks(uint32_t block, void *dst, uint32_t count)
         hal_debug_sd[5] = SDHC->SDHC_PRSSTAT;
         hal_debug_sd[6] = block;
         sd_fail(2, block, 0xE2, loops, t0, &dt);
+        sd_reset_cmd();
         return -2;
     }
 
@@ -761,11 +837,14 @@ int hal_sd_write_block(uint32_t block, const void *src)
 
     SDHC->SDHC_CMDARG = arg;
     SDHC->SDHC_XFERTYP = XF_CMDINX(24) | RSPTYP(RSP_R1) | XF_DPSEL;
-    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC, sd_cmd_timeout_us, &loops)) {
+    if (!wait_bit_us(&SDHC->SDHC_IRQSTAT, IRQ_CC | SD_CMD_ERRORS,
+                     sd_cmd_timeout_us, &loops) ||
+        (SDHC->SDHC_IRQSTAT & SD_CMD_ERRORS)) {
         hal_debug_sd[1] = 0;
         hal_debug_sd[2] = 0xE6;
         hal_debug_sd[3] = SDHC->SDHC_IRQSTAT;
         sd_fail(2, block, 0xE6, loops, t0, &dt);
+        sd_reset_cmd();
         return -2;
     }
 

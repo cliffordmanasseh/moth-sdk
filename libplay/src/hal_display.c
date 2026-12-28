@@ -72,6 +72,34 @@ void hal_eve_busy_leave(void)
     irq_unlock(p);
 }
 
+static int hal_eve_busy_try_enter(void)
+{
+    uint32_t p = irq_lock();
+    if (hal_eve_busy != 0u) {
+        irq_unlock(p);
+        return -1;
+    }
+    hal_eve_busy = 1u;
+    irq_unlock(p);
+    return 0;
+}
+
+static void spi2_clear_fifos(uint32_t clr_mask)
+{
+    /* CLR_TXF is bit 11 (0x800) and CLR_RXF is bit 10 (0x400); keep
+     * SMPL_PT (bits 9:8) cleared so MISO sampling phase is never shifted. */
+    SPI2->SPI2_MCR = (SPI2->SPI2_MCR & ~SPI2_SPI2_MCR_SMPL_PT_MASK) | clr_mask;
+}
+
+static void spi2_halt_and_reset_fifos(void)
+{
+    SPI2->SPI2_MCR |= SPI2_SPI2_MCR_HALT_MASK;
+    *(volatile uint16_t *)((uintptr_t)&SPI2->SPI2_PUSHR + 2u) = 0u; /* clear CONT */
+    spi2_clear_fifos(SPI2_SPI2_MCR_CLR_TXF_MASK | SPI2_SPI2_MCR_CLR_RXF_MASK);
+    SPI2->SPI2_SR = 0xDA0A0000u;                    /* TCF|TFUF|RFOF|RFDF (W1C) */
+    SPI2->SPI2_MCR &= ~SPI2_SPI2_MCR_HALT_MASK;
+}
+
 static int display_ready;
 
 /* EVE built-in ROM fonts 16..31 are attached to bitmap handles 16..31.  The
@@ -91,22 +119,72 @@ uint8_t hal_spi2_xfer(uint8_t b)
      * (a long per-byte wait would make a 12 KiB upload take minutes). */
     for (g = 0; g < 20000u && ((SPI2->SPI2_SR >> 12) & 0xFu); g++) { }
     if (((SPI2->SPI2_SR >> 12) & 0xFu) != 0u) {
-        SPI2->SPI2_MCR |= (1u << 9);               /* CLR_TXF */
+        spi2_clear_fifos(SPI2_SPI2_MCR_CLR_TXF_MASK);
         hal_spi2_timeouts++;
     }
     while ((SPI2->SPI2_SR >> 4) & 0xFu)            /* RXCTR drain */
         (void)SPI2->SPI2_POPR;
     SPI2->SPI2_SR = 0x80020000u;                    /* clear stale TCF, RFDF (W1C) */
-    SPI2->SPI2_PUSHR = (uint32_t)b | (1u << 16);
+    SPI2->SPI2_PUSHR = (uint32_t)b | SPI2_SPI2_PUSHR_PCS0_MASK;
     for (g = 0; g < 20000u && !((SPI2->SPI2_SR >> 4) & 0xFu); g++) { }
     if (((SPI2->SPI2_SR >> 4) & 0xFu) == 0u) {
-        SPI2->SPI2_MCR |= (1u << 9) | (1u << 10);  /* CLR_TXF | CLR_RXF */
+        spi2_clear_fifos(SPI2_SPI2_MCR_CLR_TXF_MASK | SPI2_SPI2_MCR_CLR_RXF_MASK);
         hal_spi2_timeouts++;
         return 0xFFu;
     }
     uint8_t r = (uint8_t)SPI2->SPI2_POPR;
     SPI2->SPI2_SR = 0x80020000u;
     return r;
+}
+
+/* Pipelined burst TX using MK66 DSPI2's 4-entry TX/RX FIFOs.  Keeps up to
+ * 4 bytes in flight with CONT=1 until the final byte so SCK runs continuously
+ * at 30 MHz (48 CPU cycles/byte).  Returns 0 when all bytes have finished
+ * shifting out (rx == n), or -1 on timeout (hal_spi2_timeouts incremented). */
+int hal_spi2_write_buf(const uint8_t *buf, uint32_t n)
+{
+    uint32_t g;
+    uint32_t tx = 0u, rx = 0u;
+
+    if (buf == NULL || n == 0u)
+        return 0;
+
+    for (g = 0u; g < 20000u && ((SPI2->SPI2_SR >> 12) & 0xFu); g++) { }
+    if (((SPI2->SPI2_SR >> 12) & 0xFu) != 0u) {
+        spi2_halt_and_reset_fifos();
+        hal_spi2_timeouts++;
+        return -1;
+    }
+    while ((SPI2->SPI2_SR >> 4) & 0xFu)
+        (void)SPI2->SPI2_POPR;
+    SPI2->SPI2_SR = 0x80020000u;                    /* clear stale TCF, RFDF */
+
+    g = 0u;
+    while (rx < n) {
+        int progressed = 0;
+        while (rx < tx && ((SPI2->SPI2_SR >> 4) & 0xFu)) {
+            (void)SPI2->SPI2_POPR;
+            rx++;
+            progressed = 1;
+        }
+        while (tx < n && (tx - rx) < 4u && ((SPI2->SPI2_SR >> 12) & 0xFu) < 4u) {
+            uint32_t cmd = (uint32_t)buf[tx] | SPI2_SPI2_PUSHR_PCS0_MASK;
+            if (tx + 1u < n)
+                cmd |= SPI2_SPI2_PUSHR_CONT_MASK;
+            SPI2->SPI2_PUSHR = cmd;
+            tx++;
+            progressed = 1;
+        }
+        if (progressed) {
+            g = 0u;
+        } else if (++g >= 20000u) {
+            spi2_halt_and_reset_fifos();
+            hal_spi2_timeouts++;
+            return -1;
+        }
+    }
+    SPI2->SPI2_SR = 0x80020000u;
+    return 0;
 }
 
 static uint8_t spi_xfer(uint8_t b) { return hal_spi2_xfer(b); }
@@ -136,7 +214,13 @@ static void cs_low(void)  { GPIOD->GPIOD_PCOR = (1u << 15); }  /* EVE CS# */
 static void cs_high(void)
 {
     GPIOD->GPIOD_PSOR = (1u << 15);
-    for (volatile int i = 0; i < 20; i++) { }   /* >=100 ns CS high */
+    /* FT81x tCSH min is 20 ns (~3.6 cycles at 180 MHz); 10 nops gives >=55 ns. */
+#if defined(__arm__)
+    __asm volatile (
+        "nop\n nop\n nop\n nop\n nop\n"
+        "nop\n nop\n nop\n nop\n nop\n"
+        ::: "memory");
+#endif
 }
 
 static void host_cmd(uint8_t cmd)
@@ -159,9 +243,21 @@ static void write_reg(uint32_t addr, uint32_t value)
 }
 
 
+#define DWT_DEMCR  (*(volatile uint32_t *)0xE000EDFCu)
+#define DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)
+#define DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)
+
 static void eve_delay_ms(int ms)
 {
-    for (volatile int i = 0; i < ms * 180000; i++) { }
+    if (ms <= 0) return;
+    if ((DWT_CTRL & 1u) == 0u) {
+        DWT_DEMCR |= 0x01000000u;            /* TRCENA */
+        DWT_CTRL |= 1u;                      /* CYCCNTENA */
+    }
+    for (int i = 0; i < ms; i++) {
+        uint32_t t0 = DWT_CYCCNT;
+        while ((uint32_t)(DWT_CYCCNT - t0) < 180000u) { }
+    }
 }
 
 static uint32_t eve_read_reg(uint32_t addr)
@@ -169,7 +265,7 @@ static uint32_t eve_read_reg(uint32_t addr)
     /* Bulk writes (hal_video.c) can leave the RX FIFO full; an EVE read must
      * start from a known-empty FIFO or it returns stale bytes. */
     hal_eve_busy_enter();
-    SPI2->SPI2_MCR |= (1u << 10);            /* CLR_RXF */
+    spi2_clear_fifos(SPI2_SPI2_MCR_CLR_RXF_MASK);
     while ((SPI2->SPI2_SR & 0xF0u) != 0u)    /* RXCTR drain */
         (void)SPI2->SPI2_POPR;
     cs_low();
@@ -205,7 +301,7 @@ static const uint8_t panel_init[] = {
 };
 static void tft_delay(int ms)
 {
-    for (volatile int i = 0; i < ms * 180000; i++) { }
+    eve_delay_ms(ms);
 }
 
 static void tft_cmd(uint8_t c)
@@ -401,7 +497,7 @@ static void eve_init(void)
     hal_debug_video[14] = eve_read_reg(0x302098u);
     {
         uint32_t f1 = eve_read_reg(0x302004u);    /* REG_FRAMES */
-        for (volatile int i = 0; i < 2000000; i++) { }
+        eve_delay_ms(100);
         hal_debug_video[15] = eve_read_reg(0x302004u) - f1;
     }
 
@@ -485,9 +581,11 @@ void hal_display_init(void)
     display_ready = 1;
     snap_state = HAL_DISPLAY_SNAP_IDLE;
 
+    hal_eve_busy_enter();
     display_pins_init();
     hal_debug_sub = 1;
     (void)display_bringup();
+    hal_eve_busy_leave();
 }
 
 /* Read REG_ID and keep the health counters.  1 = 0x7C, 0 = dead/absent. */
@@ -521,6 +619,7 @@ int hal_display_recover(void)
     if (hal_display_check())
         return 0;
 
+    hal_eve_busy_enter();
     hal_debug_sub = 0x20;              /* recovery in progress */
     eve_cmd_reset();                   /* drop stale RAM_CMD state */
     display_pins_init();
@@ -530,11 +629,13 @@ int hal_display_recover(void)
         snap_state = HAL_DISPLAY_SNAP_IDLE;   /* old image is gone */
         hal_display_recoveries++;
         hal_debug_sub = 0x21;          /* recovered */
+        hal_eve_busy_leave();
         return 0;
     }
 
     hal_display_failures++;
     hal_debug_sub = 0x22;              /* still dead */
+    hal_eve_busy_leave();
     return -1;
 }
 
@@ -630,9 +731,8 @@ _Static_assert(HAL_DISPLAY_SNAP_ADDR >= 0x000A4000u,
 _Static_assert(HAL_DISPLAY_SNAP_ADDR + HAL_DISPLAY_SNAP_BYTES <= 0x00100000u,
                "snapshot runs past the 1 MiB RAM_G");
 
-static void snap_ramg_read(uint32_t addr, uint8_t *p, uint32_t len)
+static void snap_ramg_read_locked(uint32_t addr, uint8_t *p, uint32_t len)
 {
-    hal_eve_busy_enter();
     cs_low();
     spi_byte((uint8_t)(addr >> 16));
     spi_byte((uint8_t)(addr >> 8));
@@ -641,7 +741,6 @@ static void snap_ramg_read(uint32_t addr, uint8_t *p, uint32_t len)
     for (uint32_t i = 0; i < len; i++)
         p[i] = spi_xfer(0x00);
     cs_high();
-    hal_eve_busy_leave();
 }
 
 /* General EVE memory read.  Returns -1 if an SPI byte timed out, so a CRC
@@ -699,24 +798,26 @@ uint32_t hal_display_crc_ramg(uint32_t addr, uint32_t len)
  * bytes, then hold CS# high for at least 1 us measured by hal_micros(). */
 int hal_display_bus_recover(void)
 {
+    hal_eve_busy_enter();
     uint32_t t0 = (uint32_t)hal_micros();
     while (((SPI2->SPI2_SR >> 12) & 0xFu) || ((SPI2->SPI2_SR >> 4) & 0xFu)) {
         if ((uint32_t)hal_micros() - t0 >= 1000u) {
-            SPI2->SPI2_MCR |= (1u << 9) | (1u << 10);  /* CLR_TXF|CLR_RXF */
+            spi2_halt_and_reset_fifos();
+            hal_eve_busy_leave();
             return -1;
         }
     }
     cs_high();
     t0 = (uint32_t)hal_micros();
     while ((uint32_t)hal_micros() - t0 < 1u) { }
+    hal_eve_busy_leave();
     return 0;
 }
 
 /* Board state dump: RAM_G and RAM_DL use the memory-read protocol; the
  * register window is read one 32-bit register per CS frame (registers do
- * not auto-increment like memory).  The caller checks hal_eve_busy first;
- * this function holds the bus for the whole block, so one chunk cannot be
- * split by another EVE transaction. */
+ * not auto-increment like memory).  Acquires hal_eve_busy atomically so a
+ * chunk cannot be split or collide with another EVE transaction. */
 int hal_eve_dump_read(uint32_t addr, void *data, uint32_t len)
 {
     uint8_t *p = (uint8_t *)data;
@@ -724,29 +825,36 @@ int hal_eve_dump_read(uint32_t addr, void *data, uint32_t len)
         return -1;
     if (!display_ready)
         return -1;
-    if (hal_eve_busy != 0)
+    if (hal_eve_busy_try_enter() != 0)
         return 1;
 
     /* HAL_EVE_DUMP_RAMG_BASE is 0, so only the upper bound needs a test. */
     if (addr < HAL_EVE_DUMP_RAMG_BASE + HAL_EVE_DUMP_RAMG_SIZE) {
-        if (len > HAL_EVE_DUMP_RAMG_BASE + HAL_EVE_DUMP_RAMG_SIZE - addr)
+        if (len > HAL_EVE_DUMP_RAMG_BASE + HAL_EVE_DUMP_RAMG_SIZE - addr) {
+            hal_eve_busy_leave();
             return -1;
-        snap_ramg_read(addr, p, len);
+        }
+        snap_ramg_read_locked(addr, p, len);
+        hal_eve_busy_leave();
         return 0;
     }
     if (addr >= HAL_EVE_DUMP_RAMDL_BASE &&
         addr < HAL_EVE_DUMP_RAMDL_BASE + HAL_EVE_DUMP_RAMDL_SIZE) {
-        if (len > HAL_EVE_DUMP_RAMDL_BASE + HAL_EVE_DUMP_RAMDL_SIZE - addr)
+        if (len > HAL_EVE_DUMP_RAMDL_BASE + HAL_EVE_DUMP_RAMDL_SIZE - addr) {
+            hal_eve_busy_leave();
             return -1;
-        snap_ramg_read(addr, p, len);
+        }
+        snap_ramg_read_locked(addr, p, len);
+        hal_eve_busy_leave();
         return 0;
     }
     if (addr < HAL_EVE_DUMP_REG_BASE ||
         addr >= HAL_EVE_DUMP_REG_BASE + HAL_EVE_DUMP_REG_SIZE ||
-        len > HAL_EVE_DUMP_REG_BASE + HAL_EVE_DUMP_REG_SIZE - addr)
+        len > HAL_EVE_DUMP_REG_BASE + HAL_EVE_DUMP_REG_SIZE - addr) {
+        hal_eve_busy_leave();
         return -1;
+    }
 
-    hal_eve_busy_enter();
     for (uint32_t off = 0; off < len; off += 4) {
         uint32_t a = addr + off;
         cs_low();
@@ -773,15 +881,41 @@ int hal_display_snapshot(void)
         return -1;
     if (snap_state == HAL_DISPLAY_SNAP_BUSY)
         return 1;                             /* one capture at a time */
-    if (hal_eve_busy != 0)
+    if (hal_eve_busy_try_enter() != 0)
         return 1;                             /* retry when the frame is done */
 
+    /* Non-blocking CMDB submission: never call eve_cmd_recover() or spin on
+     * REG_CMDB_SPACE here, so this stays bounded even if called directly. */
+    uint32_t to0 = hal_spi2_timeouts;
     snap_rotate = (uint8_t)(eve_read_reg(SNAP_REG_ROTATE) & 7u);
-    if (eve_cmdb_begin() != 0)
+    uint32_t rd = eve_read_reg(0x3020F8u) & 0xFFFu;   /* REG_CMD_READ */
+    if (rd == 0xFFFu || hal_spi2_timeouts != to0) {
+        snap_state = HAL_DISPLAY_SNAP_ERROR;
+        hal_eve_busy_leave();
+        return -1;
+    }
+    uint32_t space = eve_read_reg(0x302574u);         /* REG_CMDB_SPACE */
+    if (space > 0x1000u || hal_spi2_timeouts != to0) {
+        hal_eve_busy_leave();
         return 1;
-    eve_cmdb_word(0xFFFFFF1Fu);               /* CMD_SNAPSHOT */
-    eve_cmdb_word(HAL_DISPLAY_SNAP_ADDR);
-    if (eve_cmdb_end() != 0) {
+    }
+    if (space < 8u) {
+        hal_eve_busy_leave();
+        return 1;
+    }
+    static const uint8_t pkt[11] = {
+        0xB0u, 0x25u, 0x78u,                  /* REG_CMDB_WRITE */
+        0x1Fu, 0xFFu, 0xFFu, 0xFFu,           /* CMD_SNAPSHOT */
+        (uint8_t)(HAL_DISPLAY_SNAP_ADDR),
+        (uint8_t)(HAL_DISPLAY_SNAP_ADDR >> 8),
+        (uint8_t)(HAL_DISPLAY_SNAP_ADDR >> 16),
+        (uint8_t)(HAL_DISPLAY_SNAP_ADDR >> 24),
+    };
+    cs_low();
+    int rc = hal_spi2_write_buf(pkt, sizeof(pkt));
+    cs_high();
+    hal_eve_busy_leave();
+    if (rc != 0 || hal_spi2_timeouts != to0) {
         snap_state = HAL_DISPLAY_SNAP_ERROR;
         return -1;
     }
@@ -793,10 +927,11 @@ int hal_display_snapshot_state(void)
 {
     if (snap_state != HAL_DISPLAY_SNAP_BUSY)
         return snap_state;
-    if (hal_eve_busy != 0)
+    if (hal_eve_busy_try_enter() != 0)
         return HAL_DISPLAY_SNAP_BUSY;
 
     int idle = eve_cmd_idle();
+    hal_eve_busy_leave();
     if (idle < 0) {
         snap_state = HAL_DISPLAY_SNAP_ERROR;
         return snap_state;
@@ -817,8 +952,9 @@ int hal_display_snapshot_read(uint32_t off, void *buf, uint32_t len)
         return -1;
     if (off > HAL_DISPLAY_SNAP_BYTES || len > HAL_DISPLAY_SNAP_BYTES - off)
         return -1;
-    if (hal_eve_busy != 0)
+    if (hal_eve_busy_try_enter() != 0)
         return 1;                             /* retry this chunk */
-    snap_ramg_read(HAL_DISPLAY_SNAP_ADDR + off, (uint8_t *)buf, len);
+    snap_ramg_read_locked(HAL_DISPLAY_SNAP_ADDR + off, (uint8_t *)buf, len);
+    hal_eve_busy_leave();
     return 0;
 }

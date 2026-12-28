@@ -52,6 +52,16 @@ __attribute__((weak)) void hal_ui_font_bind_all(void) { }
 
 int hal_ui_dl_active(void) { return dl_active; }
 
+void hal_ui_on_cmd_reset(void) { dl_active = 0; }
+
+void hal_ui_abort(void)
+{
+    if (!dl_active)
+        return;
+    dl_active = 0;
+    (void)eve_cmdb_end();
+}
+
 void hal_ui_begin(uint32_t bg)
 {
     if (eve_cmdb_begin() != 0) {

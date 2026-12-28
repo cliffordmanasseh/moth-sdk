@@ -102,7 +102,9 @@ typedef struct {
 /* Place the BDT and endpoint buffers at 0x1FFF0000 (SRAM_L), below the
  * vector table copy at 0x1FFF0600, so the USB DMA master can reach them
  * reliably on hardware. */
+#ifndef USB_DMA_BASE
 #define USB_DMA_BASE 0x1FFF0000u
+#endif
 
 typedef struct {
     bdt_t    table[(NUM_ENDPOINTS + 1) * 4];
@@ -119,7 +121,7 @@ typedef struct {
 #endif
 } usb_dma_t;
 
-static usb_dma_t * const dma = (usb_dma_t *)USB_DMA_BASE;
+#define dma      ((usb_dma_t *)(uintptr_t)USB_DMA_BASE)
 #define table    dma->table
 #define ep0_rx   dma->ep0_rx
 #define ep0_tx   dma->ep0_tx
@@ -150,17 +152,22 @@ static bool set_address_pending;
 static uint8_t set_address_value;
 
 static void (*midi_sink)(uint8_t byte);
+static volatile uint8_t snap_req_pending;
+static volatile uint8_t snap_req_err;
+
+static volatile uint32_t dbg_out_tok[5], dbg_set_if;
+/* Host command inject ring (vendor request 0x4E). */
+#define INJ_CAP 32u
+static volatile uint16_t inj_q[INJ_CAP][2];
+static volatile uint8_t inj_head, inj_tail;
 
 #if HAL_USB_MIDI
 static volatile bool midi_tx_busy;
 static volatile uint32_t midi_clock_count;
 static volatile uint32_t midi_last_clock_us;
 static void usb_midi_rx(const uint8_t *data, int n);
-static volatile uint32_t dbg_out_tok[5], dbg_set_if;
-/* Host command inject ring (vendor request 0x4E). */
-#define INJ_CAP 32u
-static volatile uint16_t inj_q[INJ_CAP][2];
-static volatile uint8_t inj_head, inj_tail;
+static void midi_reset_internal(bool reset_bank);
+static void midi_ep4_clear_halt(void);
 #endif
 
 /* ---------------------------------------------------------- descriptors -- */
@@ -340,6 +347,20 @@ static void usb_setup_send(const uint8_t *data, uint32_t datalen)
     ep0_tx_len = (uint16_t)datalen;
 }
 
+static volatile uint8_t *usb_endpt_reg(int ep)
+{
+    switch (ep) {
+    case 0: return &USB0->USB0_ENDPT0;
+    case 1: return &USB0->USB0_ENDPT1;
+    case 2: return &USB0->USB0_ENDPT2;
+#if HAL_USB_MIDI
+    case 3: return &USB0->USB0_ENDPT3;
+    case 4: return &USB0->USB0_ENDPT4;
+#endif
+    default: return NULL;
+    }
+}
+
 static void usb_setup_request(void)
 {
     const uint8_t *data = NULL;
@@ -360,11 +381,11 @@ static void usb_setup_request(void)
             bdt_set_rx(BDI(2, RX, 0), bulk_rx[0], sizeof bulk_rx[0]);
             bdt_set_rx(BDI(2, RX, 1), bulk_rx[1], sizeof bulk_rx[1]);
 #if HAL_USB_MIDI
-            /* SET_CONFIGURATION resets the host's endpoint data toggles.
-             * Reset ours too, or every second EP4 IN transfer is discarded
-             * after the host reconfigures the device.  The TX ring is
-             * dropped so a previous run cannot leak into this one. */
-            hal_usb_midi_reset();
+            /* SET_CONFIGURATION resets host data toggles without issuing a
+             * USB bus reset (no ODDRST), so preserve/resync midi_tx_bank to
+             * match the SIE's live ping-pong pointer while resetting toggle,
+             * busy flag, and rings. */
+            midi_reset_internal(false);
             USB0->USB0_ENDPT3 = 0x19;      /* MIDI OUT, host -> device */
             USB0->USB0_ENDPT4 = 0x15;      /* MIDI IN, device -> host  */
             bdt_set_rx(BDI(3, RX, 0), midi_rx[0], sizeof midi_rx[0]);
@@ -373,6 +394,20 @@ static void usb_setup_request(void)
             dbg_cfg_desc[1] = table[BDI(3, RX, 1)].desc;
             dbg_cfg_count++;
 #endif
+        } else {
+            USB0->USB0_ENDPT1 = 0;
+            USB0->USB0_ENDPT2 = 0;
+#if HAL_USB_MIDI
+            USB0->USB0_ENDPT3 = 0;
+            USB0->USB0_ENDPT4 = 0;
+            midi_reset_internal(false);
+#endif
+            for (int i = 1; i <= NUM_ENDPOINTS; i++) {
+                bdt_clear(BDI(i, RX, 0));
+                bdt_clear(BDI(i, RX, 1));
+                bdt_clear(BDI(i, TX, 0));
+                bdt_clear(BDI(i, TX, 1));
+            }
         }
         break;
 
@@ -390,8 +425,9 @@ static void usb_setup_request(void)
         reply[0] = 0; reply[1] = 0;
         {
             int ep = setup.wIndex & 0x7F;
-            if (ep > NUM_ENDPOINTS) { endpoint0_stall(); return; }
-            if (*(uint8_t *)(&USB0->USB0_ENDPT0 + ep * 4) & 0x02)
+            volatile uint8_t *reg = usb_endpt_reg(ep);
+            if (reg == NULL) { endpoint0_stall(); return; }
+            if (*reg & 0x02)
                 reply[0] = 1;
         }
         data = reply; datalen = 2;
@@ -428,12 +464,22 @@ static void usb_setup_request(void)
         }
         break;
 
-    case 0x0A80:                    /* GET_INTERFACE */
+    case 0x0A81:                    /* GET_INTERFACE (USB 2.0 Table 9-4) */
+#if HAL_USB_MIDI
+        if (setup.wIndex > 2u) { endpoint0_stall(); return; }
+#else
+        if (setup.wIndex > 0u) { endpoint0_stall(); return; }
+#endif
         reply[0] = 0;
         data = reply; datalen = 1;
         break;
 
-    case 0x0B00:                    /* SET_INTERFACE */
+    case 0x0B01:                    /* SET_INTERFACE (USB 2.0 Table 9-4) */
+#if HAL_USB_MIDI
+        if (setup.wIndex > 2u || setup.wValue != 0u) { endpoint0_stall(); return; }
+#else
+        if (setup.wIndex > 0u || setup.wValue != 0u) { endpoint0_stall(); return; }
+#endif
         dbg_set_if++;
         break;
 
@@ -441,17 +487,20 @@ static void usb_setup_request(void)
     case 0x0302:                    /* SET_FEATURE (endpoint) */
         {
             int ep = setup.wIndex & 0x7F;
-            if (ep == 0 || ep > NUM_ENDPOINTS || setup.wValue != 0) {
+            volatile uint8_t *reg = usb_endpt_reg(ep);
+            if (ep == 0 || reg == NULL || setup.wValue != 0) {
                 endpoint0_stall(); return;
             }
             if (setup.bRequest == 3)
-                *(uint8_t *)(&USB0->USB0_ENDPT0 + ep * 4) |= 0x02;
+                *reg |= 0x02;
             else {
-                *(uint8_t *)(&USB0->USB0_ENDPT0 + ep * 4) &= ~0x02;
+                *reg &= (uint8_t)~0x02;
 #if HAL_USB_MIDI
                 if (ep == 3 && configured) {
                     bdt_set_rx(BDI(3, RX, 0), midi_rx[0], sizeof midi_rx[0]);
                     bdt_set_rx(BDI(3, RX, 1), midi_rx[1], sizeof midi_rx[1]);
+                } else if (ep == 4 && configured) {
+                    midi_ep4_clear_halt();
                 }
 #endif
             }
@@ -549,10 +598,23 @@ static void usb_setup_request(void)
     case 0x4AC0: {                  /* snapshot control and status */
         uint32_t w0;
         if (setup.wValue == 0) {
-            int rc = hal_display_snapshot();
-            w0 = (rc == 0) ? 0u : (rc == 1 ? 1u : 2u);
+            /* Defer CMD_SNAPSHOT submission to hal_usb_poll() so the USB ISR
+             * never initiates EVE command transactions. */
+            if (snap_req_pending) {
+                w0 = 1u;
+            } else {
+                snap_req_err = 0u;
+                snap_req_pending = 1u;
+                w0 = 0u;
+            }
         } else {
-            int st = hal_display_snapshot_state();
+            int st;
+            if (snap_req_pending)
+                st = HAL_DISPLAY_SNAP_BUSY;
+            else if (snap_req_err)
+                st = HAL_DISPLAY_SNAP_ERROR;
+            else
+                st = hal_display_snapshot_state();
             w0 = ((uint32_t)st & 0xFu) |
                  ((uint32_t)hal_display_snapshot_rotate() << 8) |
                  (0x37u << 16);
@@ -716,15 +778,28 @@ void hal_usb_handler(void)            /* IRQ53 */
         set_address_pending = false;
         ep0_tx_ptr = NULL;
         ep0_tx_len = 0;
+        snap_req_pending = 0u;
+        snap_req_err = 0u;
 
         bdt_set(BDI(0, RX, 0), ep0_rx[0], EP0_SIZE, DATA0);
         bdt_set(BDI(0, RX, 1), ep0_rx[1], EP0_SIZE, DATA0);
         bdt_clear(BDI(0, TX, 0));
         bdt_clear(BDI(0, TX, 1));
+        USB0->USB0_ENDPT1 = 0;
+        USB0->USB0_ENDPT2 = 0;
+#if HAL_USB_MIDI
+        USB0->USB0_ENDPT3 = 0;
+        USB0->USB0_ENDPT4 = 0;
+#endif
         for (int i = 1; i <= NUM_ENDPOINTS; i++) {
+            bdt_clear(BDI(i, RX, 0));
+            bdt_clear(BDI(i, RX, 1));
             bdt_clear(BDI(i, TX, 0));
             bdt_clear(BDI(i, TX, 1));
         }
+#if HAL_USB_MIDI
+        hal_usb_midi_reset();         /* ODDRST just ran: bank -> 0 */
+#endif
 
         USB0->USB0_ENDPT0 = 0x0D;     /* RX | TX | handshake */
         USB0->USB0_ERRSTAT = 0xFF;
@@ -744,7 +819,7 @@ void hal_usb_handler(void)            /* IRQ53 */
         int ep = idx >> 2;
 
         if (pid == 0x0D) {            /* SETUP received */
-            setup_buffer = (volatile uint8_t *)table[idx].addr;
+            setup_buffer = (volatile uint8_t *)(uintptr_t)table[idx].addr;
             setup.bmRequestType = setup_buffer[0];
             setup.bRequest      = setup_buffer[1];
             setup.wValue  = (uint16_t)(setup_buffer[2] | (setup_buffer[3] << 8));
@@ -783,7 +858,9 @@ void hal_usb_handler(void)            /* IRQ53 */
             if (ep == 4) {
                 midi_tx_busy = false;
                 hal_usb_midi_pump();
-            } else
+            } else if (ep == 0)
+#else
+            if (ep == 0)
 #endif
             {
                 const uint8_t *p = ep0_tx_ptr;
@@ -809,7 +886,8 @@ void hal_usb_handler(void)            /* IRQ53 */
                 int n = (int)(table[idx].desc >> 16) & 0x3FF;
                 uint8_t *buf = bulk_rx[idx & 1];
 
-                bdt_set_rx(idx, buf, sizeof bulk_rx[0]);
+                /* Consume before re-arming so USB DMA cannot overwrite this
+                 * ping-pong bank mid-read. */
                 if (midi_sink && n > 0 && n <= (int)sizeof bulk_rx[0]) {
                     for (int i = 0; i + 3 < n; i += 4) {
                         int ci = buf[i] & 0x0F;
@@ -817,6 +895,7 @@ void hal_usb_handler(void)            /* IRQ53 */
                             if (buf[i + j]) midi_sink(buf[i + j]);
                     }
                 }
+                bdt_set_rx(idx, buf, sizeof bulk_rx[0]);
             }
 #if HAL_USB_MIDI
             else if (ep == 3 && configured) {
@@ -920,8 +999,57 @@ bool hal_usb_configured(void)
 }
 
 /* The app main loop polls this; the actual work is interrupt-driven. */
+/* Mask only USB IRQ53 (and lower-urgency IRQs like PendSV 0xF0) via
+ * BASEPRI_MAX so SysTick (0x20), UART4/PIT/WS2812 (0x40), and composer
+ * Audio DMA (0x60) are never masked. */
+static inline uint32_t usb_irq_lock(void)
+{
+#if defined(__arm__)
+    uint32_t old;
+    uint32_t prio = ((volatile uint8_t *)0xE000E400u)[53];
+    if (prio == 0u) prio = 0x70u;
+    __asm volatile (
+        "mrs %0, basepri\n"
+        "msr basepri_max, %1\n"
+        "isb\n"
+        : "=&r" (old)
+        : "r" (prio)
+        : "memory");
+    return old;
+#else
+    return 0u;
+#endif
+}
+
+static inline void usb_irq_unlock(uint32_t old)
+{
+#if defined(__arm__)
+    __asm volatile (
+        "msr basepri, %0\n"
+        :: "r" (old)
+        : "memory");
+#else
+    (void)old;
+#endif
+}
+
 void hal_usb_poll(void)
 {
+    if (snap_req_pending) {
+        /* Advance any in-flight snapshot out of BUSY first so a back-to-back
+         * 0x4AC0 wValue=0 request cannot deadlock waiting for BUSY to clear. */
+        if (hal_display_snapshot_state() != HAL_DISPLAY_SNAP_BUSY) {
+            int rc = hal_display_snapshot();
+            if (rc == 0 || rc < 0) {
+                uint32_t lk = usb_irq_lock();
+                if (snap_req_pending) {
+                    snap_req_err = (rc < 0) ? 1u : 0u;
+                    snap_req_pending = 0u;
+                }
+                usb_irq_unlock(lk);
+            }
+        }
+    }
 #if HAL_USB_MIDI
     hal_usb_midi_pump();
 #endif
@@ -949,53 +1077,81 @@ void hal_usb_midi_send(const uint8_t *bytes, int n)
  */
 
 #define USB_MIDI_TX_PACKETS 128u
-#define USB_MIDI_RX_QUEUE 16u
+#define USB_MIDI_RX_PACKETS 64u   /* capacity 63 >= 32 (both 64 B ping-pong banks) */
 
 static uint8_t midi_tx_ring[USB_MIDI_TX_PACKETS * 4u];
 static volatile uint16_t midi_tx_head;
 static volatile uint16_t midi_tx_tail;
 static uint8_t midi_tx_bank;
 static uint8_t midi_tx_toggle;
-static midi_parser_t midi_usb_parser;
+static midi_parser_t midi_usb_parser;   /* main-loop only (SysEx stays valid) */
 
-typedef struct {
-    midi_msg_t msg;
-    uint8_t sysex[MIDI_SYSEX_MAX];
-} usb_midi_msg_t;
-
-static usb_midi_msg_t midi_rx_queue[USB_MIDI_RX_QUEUE];
+static uint8_t midi_rx_ring[USB_MIDI_RX_PACKETS * 4u];
 static volatile uint8_t midi_rx_head;
 static volatile uint8_t midi_rx_tail;
+static volatile uint8_t midi_rx_reset_pending;
 static hal_usb_midi_stats_t midi_stats;
 
-static inline void midi_irq_disable(void)
+static inline uint32_t midi_irq_lock(void) { return usb_irq_lock(); }
+static inline void midi_irq_unlock(uint32_t old) { usb_irq_unlock(old); }
+
+static inline void midi_barrier(void)
 {
-    __asm volatile ("cpsid i" ::: "memory");
+#if defined(__arm__)
+    __asm volatile ("dmb" ::: "memory");
+#else
+    __asm volatile ("" ::: "memory");
+#endif
 }
 
-static inline void midi_irq_enable(void)
+static void midi_tx_bank_resync(void)
 {
-    __asm volatile ("cpsie i" ::: "memory");
+    bool own0 = (table[BDI(4, TX, 0)].desc & BDT_OWN) != 0u;
+    bool own1 = (table[BDI(4, TX, 1)].desc & BDT_OWN) != 0u;
+    if (own0 && !own1) midi_tx_bank = 0u;
+    else if (own1 && !own0) midi_tx_bank = 1u;
+}
+
+static void midi_ep4_clear_halt(void)
+{
+    midi_tx_bank_resync();
+    bdt_clear(BDI(4, TX, 0));
+    bdt_clear(BDI(4, TX, 1));
+    midi_tx_toggle = 0u;
+    midi_tx_busy = false;
+    hal_usb_midi_pump();
+}
+
+static void midi_reset_internal(bool reset_bank)
+{
+    midi_tx_head = 0u;
+    midi_tx_tail = 0u;
+    if (reset_bank)
+        midi_tx_bank = 0u;
+    else
+        midi_tx_bank_resync();
+    midi_tx_toggle = 0u;
+    midi_tx_busy = false;
+    bdt_clear(BDI(4, TX, 0));
+    bdt_clear(BDI(4, TX, 1));
+    midi_rx_head = 0u;
+    midi_rx_tail = 0u;
+    /* Defer midi_parser_init() to hal_usb_midi_poll_msg() so an ISR reset
+     * cannot zero the live SysEx buffer while the main loop reads it. */
+    midi_rx_reset_pending = 1u;
+    memset(&midi_stats, 0, sizeof(midi_stats));
 }
 
 void hal_usb_midi_reset(void)
 {
-    midi_tx_head = 0;
-    midi_tx_tail = 0;
-    midi_tx_bank = 0;
-    midi_tx_toggle = 0;
-    midi_tx_busy = false;
-    bdt_clear(BDI(4, TX, 0));
-    bdt_clear(BDI(4, TX, 1));
-    midi_rx_head = 0;
-    midi_rx_tail = 0;
-    memset(&midi_stats, 0, sizeof(midi_stats));
-    midi_parser_init(&midi_usb_parser);
+    midi_reset_internal(true);
 }
 
 void hal_usb_midi_init(void)
 {
-    hal_usb_midi_reset();
+    midi_parser_init(&midi_usb_parser);
+    midi_reset_internal(true);
+    midi_rx_reset_pending = 0u;
 }
 
 /* BUG_HUNT 42: after the very first enumeration following a power-up the EP3
@@ -1008,20 +1164,24 @@ static void usb_rearm_cleared_out(void)
     if (!configured) return;
     if (table[BDI(3, RX, 0)].desc == 0u && table[BDI(3, RX, 0)].addr == 0u &&
         table[BDI(3, RX, 1)].desc == 0u && table[BDI(3, RX, 1)].addr == 0u) {
-        midi_irq_disable();
-        bdt_set_rx(BDI(3, RX, 0), midi_rx[0], sizeof midi_rx[0]);
-        bdt_set_rx(BDI(3, RX, 1), midi_rx[1], sizeof midi_rx[1]);
-        midi_irq_enable();
-        dbg_heal++;
+        uint32_t lk = midi_irq_lock();
+        if (configured &&
+            table[BDI(3, RX, 0)].desc == 0u && table[BDI(3, RX, 0)].addr == 0u &&
+            table[BDI(3, RX, 1)].desc == 0u && table[BDI(3, RX, 1)].addr == 0u) {
+            bdt_set_rx(BDI(3, RX, 0), midi_rx[0], sizeof midi_rx[0]);
+            bdt_set_rx(BDI(3, RX, 1), midi_rx[1], sizeof midi_rx[1]);
+            dbg_heal++;
+        }
+        midi_irq_unlock(lk);
     }
 }
 
 void hal_usb_midi_pump(void)
 {
     usb_rearm_cleared_out();
-    midi_irq_disable();
-    if (midi_tx_busy || midi_tx_head == midi_tx_tail) {
-        midi_irq_enable();
+    uint32_t lk = midi_irq_lock();
+    if (!configured || midi_tx_busy || midi_tx_head == midi_tx_tail) {
+        midi_irq_unlock(lk);
         return;
     }
 
@@ -1039,7 +1199,7 @@ void hal_usb_midi_pump(void)
             midi_tx_toggle);
     midi_tx_bank ^= 1;
     midi_tx_toggle ^= 1;
-    midi_irq_enable();
+    midi_irq_unlock(lk);
 }
 
 uint32_t hal_usb_midi_clock_count(void)
@@ -1052,37 +1212,82 @@ uint32_t hal_usb_midi_last_clock_us(void)
     return midi_last_clock_us;
 }
 
+static inline void midi_tx_push_pkt(uint16_t *head, uint8_t b0, uint8_t b1,
+                                    uint8_t b2, uint8_t b3)
+{
+    uint8_t *dst = &midi_tx_ring[*head * 4u];
+    dst[0] = b0;
+    dst[1] = b1;
+    dst[2] = b2;
+    dst[3] = b3;
+    *head = (uint16_t)((*head + 1u) & (USB_MIDI_TX_PACKETS - 1u));
+}
+
 int hal_usb_midi_send_msg(const midi_msg_t *m)
 {
     if (!configured || m == NULL) {
         return -1;
     }
 
-    uint8_t packets[MIDI_SYSEX_MAX * 2u];
-    int n = midi_usb_encode(0, m, packets, sizeof(packets));
-    if (n <= 0) {
+    if (m->type == MIDI_MSG_SYSEX) {
+        if (m->sysex == NULL || m->sysex_len < 2u ||
+            m->sysex_len > MIDI_SYSEX_MAX) {
+            return -1;
+        }
+        uint16_t n = (uint16_t)((m->sysex_len + 2u) / 3u);
+        uint32_t lk = midi_irq_lock();
+        uint16_t head = midi_tx_head;
+        uint16_t tail = midi_tx_tail;
+        uint16_t space = (uint16_t)((uint16_t)(tail - head - 1u) &
+                                    (uint16_t)(USB_MIDI_TX_PACKETS - 1u));
+        if (n > space) {
+            midi_stats.tx_dropped++;
+            midi_irq_unlock(lk);
+            return -1;
+        }
+        uint16_t off = 0u;
+        uint16_t left = m->sysex_len;
+        while (left > 3u) {
+            midi_tx_push_pkt(&head, 0x04u, m->sysex[off],
+                             m->sysex[off + 1u], m->sysex[off + 2u]);
+            off = (uint16_t)(off + 3u);
+            left = (uint16_t)(left - 3u);
+        }
+        midi_tx_push_pkt(&head, (uint8_t)(0x04u + left), m->sysex[off],
+                         (left > 1u) ? m->sysex[off + 1u] : 0u,
+                         (left > 2u) ? m->sysex[off + 2u] : 0u);
+        midi_tx_head = head;
+        midi_stats.tx_packets += (uint32_t)n;
+        midi_stats.tx_bytes += (uint32_t)n * 4u;
+        midi_stats.tx_messages++;
+        midi_irq_unlock(lk);
+
+        hal_usb_midi_pump();
+        return 0;
+    }
+
+    uint8_t pkt[4];
+    int n = midi_usb_encode(0, m, pkt, sizeof(pkt));
+    if (n != 1) {
         return -1;
     }
 
-    midi_irq_disable();
+    uint32_t lk = midi_irq_lock();
     uint16_t head = midi_tx_head;
     uint16_t tail = midi_tx_tail;
     uint16_t space = (uint16_t)((uint16_t)(tail - head - 1u) &
                                 (uint16_t)(USB_MIDI_TX_PACKETS - 1u));
-    if ((uint16_t)n > space) {
-        midi_irq_enable();
+    if (space < 1u) {
         midi_stats.tx_dropped++;
+        midi_irq_unlock(lk);
         return -1;
     }
-    for (int i = 0; i < n; i++) {
-        memcpy(&midi_tx_ring[head * 4], &packets[i * 4], 4);
-        head = (uint16_t)((head + 1u) & (USB_MIDI_TX_PACKETS - 1u));
-    }
+    midi_tx_push_pkt(&head, pkt[0], pkt[1], pkt[2], pkt[3]);
     midi_tx_head = head;
-    midi_stats.tx_packets += (uint32_t)n;
-    midi_stats.tx_bytes += (uint32_t)n * 4u;
+    midi_stats.tx_packets += 1u;
+    midi_stats.tx_bytes += 4u;
     midi_stats.tx_messages++;
-    midi_irq_enable();
+    midi_irq_unlock(lk);
 
     hal_usb_midi_pump();
     return 0;
@@ -1094,30 +1299,25 @@ static void usb_midi_rx(const uint8_t *data, int n)
     midi_stats.rx_packets += (uint32_t)(n / 4);
 
     for (int i = 0; i + 3 < n; i += 4) {
-        midi_msg_t msg;
-        int r = midi_usb_decode(&midi_usb_parser, 0, data + i, &msg);
-        if (r == 1) {
-            if (msg.type == MIDI_MSG_CLOCK) {
-                midi_last_clock_us = (uint32_t)hal_micros();
-                midi_clock_count++;
-            }
-            uint8_t next = (uint8_t)((midi_rx_head + 1u) &
-                                     (USB_MIDI_RX_QUEUE - 1u));
-            if (next != midi_rx_tail) {
-                midi_rx_queue[midi_rx_head].msg = msg;
-                if (msg.type == MIDI_MSG_SYSEX) {
-                    memcpy(midi_rx_queue[midi_rx_head].sysex, msg.sysex,
-                           msg.sysex_len);
-                    midi_rx_queue[midi_rx_head].msg.sysex =
-                        midi_rx_queue[midi_rx_head].sysex;
-                }
-                midi_rx_head = next;
-                midi_stats.rx_messages++;
-            } else {
-                midi_stats.rx_dropped++;
-            }
-        } else if (r < 0) {
-            midi_stats.rx_malformed++;
+        uint8_t b0 = data[i];
+        uint8_t cin = (uint8_t)(b0 & 0x0Fu);
+        if ((b0 >> 4) == 0u && (cin == 0x0Fu || cin == 0x05u) &&
+            data[i + 1] == 0xF8u) {
+            midi_last_clock_us = (uint32_t)hal_micros();
+            midi_clock_count++;
+        }
+        uint8_t head = midi_rx_head;
+        uint8_t next = (uint8_t)((head + 1u) & (USB_MIDI_RX_PACKETS - 1u));
+        if (next != midi_rx_tail) {
+            uint8_t *dst = &midi_rx_ring[head * 4u];
+            dst[0] = b0;
+            dst[1] = data[i + 1];
+            dst[2] = data[i + 2];
+            dst[3] = data[i + 3];
+            midi_barrier();
+            midi_rx_head = next;
+        } else {
+            midi_stats.rx_dropped++;
         }
     }
 }
@@ -1127,12 +1327,50 @@ int hal_usb_midi_poll_msg(midi_msg_t *out)
     if (!configured || out == NULL) {
         return 0;
     }
-    if (midi_rx_tail == midi_rx_head) {
-        return 0;
+
+    for (;;) {
+        uint8_t pkt[4];
+        uint32_t lk = midi_irq_lock();
+        if (midi_rx_reset_pending) {
+            midi_rx_reset_pending = 0u;
+            midi_irq_unlock(lk);
+            midi_parser_init(&midi_usb_parser);
+            continue;
+        }
+        uint8_t tail = midi_rx_tail;
+        if (tail == midi_rx_head) {
+            midi_irq_unlock(lk);
+            return 0;
+        }
+        const uint8_t *src = &midi_rx_ring[tail * 4u];
+        pkt[0] = src[0];
+        pkt[1] = src[1];
+        pkt[2] = src[2];
+        pkt[3] = src[3];
+        midi_barrier();
+        midi_rx_tail = (uint8_t)((tail + 1u) & (USB_MIDI_RX_PACKETS - 1u));
+        midi_irq_unlock(lk);
+
+        int r = midi_usb_decode(&midi_usb_parser, 0, pkt, out);
+        lk = midi_irq_lock();
+        if (midi_rx_reset_pending) {
+            /* A USBRST/SET_CONFIGURATION happened mid-decode: drop the stale
+             * pre-reset result without touching the freshly zeroed stats. */
+            midi_rx_reset_pending = 0u;
+            midi_irq_unlock(lk);
+            midi_parser_init(&midi_usb_parser);
+            continue;
+        }
+        if (r == 1) {
+            midi_stats.rx_messages++;
+            midi_irq_unlock(lk);
+            return 1;
+        }
+        if (r < 0) {
+            midi_stats.rx_malformed++;
+        }
+        midi_irq_unlock(lk);
     }
-    *out = midi_rx_queue[midi_rx_tail].msg;
-    midi_rx_tail = (uint8_t)((midi_rx_tail + 1u) & (USB_MIDI_RX_QUEUE - 1u));
-    return 1;
 }
 
 int hal_usb_inject_pop(uint16_t *value, uint16_t *index)
@@ -1172,8 +1410,8 @@ void hal_usb_midi_get_stats(hal_usb_midi_stats_t *s)
     if (s == NULL) {
         return;
     }
-    midi_irq_disable();
+    uint32_t lk = midi_irq_lock();
     *s = midi_stats;
-    midi_irq_enable();
+    midi_irq_unlock(lk);
 }
 #endif /* HAL_USB_MIDI */

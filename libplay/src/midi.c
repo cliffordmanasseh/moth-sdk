@@ -180,6 +180,11 @@ int midi_parser_feed(midi_parser_t *p, uint8_t b, midi_msg_t *out)
 
     if (b == 0xF7) {
         if (!p->in_sysex) {
+            /* Per MIDI 1.0, System Common (0xF0..0xF7) cancels running status. */
+            p->running_status = 0;
+            p->status = 0;
+            p->data_count = 0;
+            p->expected = 0;
             p->dropped++;           /* stray end */
             return 0;
         }
@@ -516,7 +521,8 @@ int midi_usb_encode(uint8_t cable, const midi_msg_t *m, uint8_t *out,
         }
         return n / 4;
     case MIDI_MSG_TUNE_REQUEST:
-        if (put_packet(cable, 0x2, 0xF6, 0, 0, out, cap, &n) != 0) {
+        /* USB-MIDI 1.0 Table 4-1: 1-byte System Common (0xF6) uses CIN 0x5. */
+        if (put_packet(cable, 0x5, 0xF6, 0, 0, out, cap, &n) != 0) {
             return -1;
         }
         return n / 4;
@@ -616,9 +622,6 @@ int midi_usb_decode(midi_parser_t *p, uint8_t cable, const uint8_t *packet,
 
     switch (cin) {
     case 0x2:                       /* 2-byte system common */
-        if (status == 0xF6) {
-            return midi_parser_feed(p, status, out);
-        }
         if (status != 0xF1 && status != 0xF3) {
             p->malformed++;
             return -1;
@@ -647,8 +650,8 @@ int midi_usb_decode(midi_parser_t *p, uint8_t cable, const uint8_t *packet,
             uint8_t b[3] = { status, d1, d2 };
             return feed_all(p, b, 3, out);
         }
-    case 0x5:                       /* SysEx end with 1 byte (or 1-byte realtime) */
-        if (status != 0xF7 && status < 0xF8) {
+    case 0x5:                       /* 1-byte system common (0xF6) / SysEx end / RT */
+        if (status != 0xF6 && status != 0xF7 && status < 0xF8) {
             p->malformed++;
             return -1;
         }
